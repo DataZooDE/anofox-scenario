@@ -298,6 +298,5 @@ SELECT * FROM mapped_lines() ORDER BY id;   -- the base now runs v2
   the scenario.
 - A macro **conflicts** when the base changed it since the scenario first touched it; the
   preview flags it and the `on_conflict` policies work as for rows.
-- The merged scenario keeps its definitions and stays callable (`u2.map_uom(...)`): a run
-  that started on v2 can keep calling v2 after v3 is merged. Do not drop merged mapping
-  versions that runs may still use (`anofox-scenario-snapshot-audit`, "Mapping versions").
+- To pin the approved version for the runs that use it, merge with
+  `snapshot := 'uom_v2_pinned'` (`anofox-scenario-snapshot-audit`, "Mapping versions").

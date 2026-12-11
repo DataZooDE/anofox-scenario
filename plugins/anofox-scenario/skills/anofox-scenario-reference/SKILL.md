@@ -39,6 +39,7 @@ Rarer errors (`key_columns`, DuckLake pins, creation options, policy typos): [be
 | `Scenario '…' not found in database '…'` (ATTACH) | not in the session's default database | create it, or `USE` the database holding it |
 | `DDL operations are not permitted in scenarios` | `CREATE` / `ALTER` / `DROP` of a table, view, index, ... on a scenario catalog (macros are allowed) | change the base schema ("Schema changes" below) |
 | `Macro Function with name "…" already exists in scenario '…'` | `CREATE MACRO alias.m` while the scenario resolves `m` (its own or the base's) | `CREATE OR REPLACE MACRO` |
+| `Cannot merge scenario '…': snapshot scenario '…' already exists` | `snapshot :=` names an existing scenario; nothing was merged | pick another name |
 | `Cannot merge scenario '…': … (macro conflict: '…' …)` | the base changed or dropped the macro since the scenario first touched it | compare with `scenario_diff_macros('main', '<s>')`, then `on_conflict := 'ours'` / `'theirs'` *(ask first)* |
 | `… macros branch only in scenarios over the host …` | macro DDL in a DuckLake-based scenario | draft the macro in a scenario over the host |
 | `Cannot … table '…': scenario '…' has unmerged changes to it` | base `DROP COLUMN` / `RENAME COLUMN` / column type change / `RENAME TO` / `DROP TABLE` on a table a scenario changed | merge the scenario (or drop it, *ask first*), then change the base; `ADD COLUMN` works anyway |
@@ -78,7 +79,7 @@ Every verb is a table function: `CALL f(...)` and `SELECT * FROM f(...)` both wo
 | `scenario_diff_summary(scenario)` | `table_name, rows_added, rows_modified, rows_removed` | One row per table the scenario wrote: "which tables did it touch". |
 | `scenario_diff_macros(scenario)` / `scenario_diff_macros(a, b)` | `schema_name, macro_name, macro_type, change_type, old_definition, new_definition` | Macro changes vs. the origin, or between two sides (`'main'` or a scenario). A merged scenario still lists what it changed. |
 | `scenario_merge_preview(scenario)` | `table_name, key, action, conflict` | No side effects. `key` as text; keyless tables list one row per copy, `key` = the whole row. Macro changes: `table_name` NULL, `key` the macro, `action` `create macro` / `replace macro` / `drop macro`. |
-| `scenario_merge(scenario, on_conflict := 'abort'\|'ours'\|'theirs')` | `tables_changed, rows_applied, conflicts_resolved` | Applies the delta and the macro changes (each macro counts in `tables_changed`). On success: frozen, `merged_at` set, delta empty, macro definitions kept. An empty plan (preview lists no rows) is a no-op: `0, 0, 0`, the scenario stays open and unfrozen. A branch's merge includes its parent's changes. Referenced tables first. Drift exceptions below. |
+| `scenario_merge(scenario, on_conflict := 'abort'\|'ours'\|'theirs', snapshot := name)` | `tables_changed, rows_applied, conflicts_resolved` | Applies the delta and the macro changes (each macro counts in `tables_changed`). On success: frozen, `merged_at` set, delta empty, macro definitions kept. An empty plan (preview lists no rows) is a no-op: `0, 0, 0`, the scenario stays open and unfrozen. A branch's merge includes its parent's changes. Referenced tables first. Drift exceptions below. |
 | `scenario_refresh(name, key_columns := MAP {...})` | `refreshed_tables` | Deprecated; only to declare `key_columns` for a keyless table not written yet. |
 | `scenario_migrate()` | `migrated_scenarios, migrated_snapshots` | One-way upgrade of a v0.1 database. |
 
@@ -126,8 +127,9 @@ Example: [behaviour.md](behaviour.md), "Transactions".
 the base alone until the merge. `alias.m(...)` (or `m(...)` after `USE alias`) finds the
 scenario's definition, else the base's; a dropped one is gone. A macro resolved through a
 scenario reads the scenario's tables and macros (unqualified names only), so
-`alias.mapping()` is the dry run. After the merge the base macro reads the base. A merged
-scenario keeps its definitions: `v3.m(...)` still runs v3 after v4 is merged (run pinning).
+`alias.mapping()` is the dry run. After the merge the base macro reads the base. A run pins
+a version through `scenario_merge(s, snapshot := 'v3_pinned')`: a frozen materialized copy of
+every table and macro right after the merge, attached `READ_ONLY`.
 Materialized scenarios copy the base's macros at creation. Recipe: `anofox-scenario-safe-change`,
 "Mapping macros".
 

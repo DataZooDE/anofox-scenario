@@ -158,21 +158,30 @@ change is a macro has a merge plan, so it is merged and frozen, not treated as a
   is frozen for good (`scenario_unfreeze` refuses), so its overlay is an immutable record of the
   approved definitions: `scenario_diff_macros('<merged>')` still shows what it changed, and
   `scenario_diff_macros('main', '<merged>')` shows how the base has moved since.
-- **Run pinning.** A run records the name of the merged scenario (the mapping version) it starts
-  with and calls the mapping through it: `ATTACH 'mapping_v3' AS m (TYPE scenario, READ_ONLY)`,
-  then `m.map_partner(...)`. Later merges (`mapping_v4`) change the base, not `mapping_v3`, so the
-  run keeps the definition it started with, across restarts (it is in the database file), until
-  someone drops `mapping_v3`. Nothing new to learn: versions are scenarios, and the name is the
-  version id.
-  - The pin covers the macros the version defined. Macros it did not touch, and its tables (the
-    merge emptied its delta), resolve to the live base. A run that must pin the code tables too
-    starts from a frozen materialized scenario instead (`mode := 'materialized'` copies every
-    table and every macro).
-  - Alternatives considered: merge keeping the superseded definition under a versioned name
-    (`map_partner__v2`) pollutes the base namespace, needs a naming scheme and garbage collection,
-    and callers must rewrite calls; a separate version table duplicates what a merged, frozen
-    scenario already is.
-- Rollback: diff the frozen version against the base, then replay its definition in a new
+- **Run pinning (decided: a version pins everything).** A run must keep the mapping version it
+  started with: the macros the version changed, the macros it did not change, and the
+  qualifier and code tables. The merged scenario alone does not give that (its delta is emptied
+  and untouched macros fall through to the live base), so the merge can freeze the version:
+  `scenario_merge('mapping_v3', snapshot := 'mapping_v3_pinned')` creates, after applying the
+  changes and in the same transaction, a frozen **materialized** scenario of that name: a copy
+  of every base table and every base macro as of the merge. A run records the snapshot's name
+  and calls the mapping through it: `ATTACH 'mapping_v3_pinned' AS m (TYPE scenario,
+  READ_ONLY)`, then `m.map_partner(...)`. The binding rule makes the snapshot's macros read the
+  snapshot's tables and call the snapshot's helper macros, so nothing a later merge does
+  reaches the run, across restarts, until the snapshot is dropped.
+  - Why a merge option and not a separate call: one statement, one transaction, so the
+    snapshot is exactly the state the merge produced (no window for another writer), and an
+    invalid or existing snapshot name refuses the merge before anything is written. It reuses
+    materialized mode, so freeze, diff, drop and introspection already work on it.
+  - Cost: materialized mode copies every base table of the host, not only the mapping's code
+    tables. Keep mapping tables in a database of their own if the host also holds large data.
+  - Alternatives considered: keeping superseded definitions under versioned names in the base
+    (`map_partner__v2`) pins neither tables nor helper macros, pollutes the namespace and
+    forces callers to rewrite calls; a version table duplicates what a frozen scenario is.
+  - The merged scenario itself still keeps its macro rows, as the record of what it changed
+    (`scenario_diff_macros('<merged>')`); calling through it pins only those definitions.
+- Rollback: diff the frozen snapshot against the base (`scenario_diff_macros('main', '<snapshot>')`,
+  `scenario_diff('main', '<snapshot>', '<table>')`), then replay its definition in a new
   scenario (`CREATE OR REPLACE MACRO ...` from `new_definition`) and merge that.
 
 ## Branching, drop, enumeration

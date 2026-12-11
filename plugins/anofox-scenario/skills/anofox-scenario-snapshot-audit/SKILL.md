@@ -208,37 +208,47 @@ SELECT * FROM oa.demand ORDER BY ALL;                 -- still the approved vari
 
 ## Mapping versions (macros)
 
-A merged scenario keeps the macro definitions it approved and stays frozen for good, so each
-merged mapping scenario is a version. A run records the version it starts with and calls the
-mapping through it, so a later merge does not change a run in flight:
+A run must keep the mapping version it started with: the mapping macros, the helper macros
+the version did not change, and the code tables. Merge each version with `snapshot :=`: in the
+same transaction, the base right after the merge (every table and macro) is frozen as a
+materialized scenario. Runs record that name and attach it read-only:
 
 ```sql
 -- doc-snippets: new session
 CREATE TABLE codes (src VARCHAR PRIMARY KEY, tgt VARCHAR);
 INSERT INTO codes VALUES ('AG', 'SP');
-CREATE MACRO map_code(c) AS (SELECT tgt FROM codes WHERE src = c);
+CREATE MACRO norm(c) AS upper(trim(c));
+CREATE MACRO map_code(c) AS (SELECT tgt FROM codes WHERE src = norm(c));
 
 CALL scenario_create('map_v1');
 ATTACH 'map_v1' AS map_v1 (TYPE scenario);
-CREATE OR REPLACE MACRO map_v1.map_code(c) AS (SELECT tgt FROM codes WHERE src = upper(c));
-SELECT * FROM scenario_merge('map_v1');
+INSERT INTO map_v1.codes VALUES ('WE', 'SH');
+SELECT * FROM scenario_merge('map_v1', snapshot := 'map_v1_pinned');
 
+-- a run starts on v1
+ATTACH 'map_v1_pinned' AS run_map (TYPE scenario, READ_ONLY);
+
+-- v2 changes a code row, the mapping and the helper macro
 CALL scenario_create('map_v2');
 ATTACH 'map_v2' AS map_v2 (TYPE scenario);
-CREATE OR REPLACE MACRO map_v2.map_code(c) AS (SELECT lower(tgt) FROM codes WHERE src = upper(c));
-SELECT * FROM scenario_merge('map_v2');
+UPDATE map_v2.codes SET tgt = 'SOLD' WHERE src = 'AG';
+CREATE OR REPLACE MACRO map_v2.norm(c) AS lower(trim(c));
+CREATE OR REPLACE MACRO map_v2.map_code(c) AS (SELECT tgt FROM codes WHERE lower(src) = norm(c));
+SELECT * FROM scenario_merge('map_v2', snapshot := 'map_v2_pinned');
 
-SELECT map_code('ag');          -- 'sp': the current version (v2)
-SELECT map_v1.map_code('ag');   -- 'SP': a run pinned to v1 keeps v1
+SELECT map_code(' ag ');          -- 'SOLD': the current version
+SELECT run_map.map_code(' ag ');  -- 'SP': the run keeps v1's macros and v1's codes
 
 -- audit: what each version changed, and how the base moved since v1
-SELECT macro_name, change_type FROM scenario_diff_macros('map_v1');
-SELECT macro_name, change_type FROM scenario_diff_macros('map_v1', 'main');
+SELECT macro_name, change_type FROM scenario_diff_macros('map_v2');
+SELECT macro_name, change_type FROM scenario_diff_macros('map_v1_pinned', 'main');
 ```
 
-- The pin covers the macros the version changed. Its tables (emptied by the merge) and the
-  macros it did not touch read the live base; to pin those too, start the run from a frozen
-  materialized scenario (it copies every table and macro).
-- Rollback: create a scenario, `CREATE OR REPLACE MACRO` with the old version's definition
-  (`new_definition` of `scenario_diff_macros('map_v1')`), review and merge it.
-- Keep versions while runs may use them; `scenario_drop` removes a version for good.
+- The snapshot copies every base table of the database, not only the code tables: keep
+  mapping tables in a database of their own if it also holds large data.
+- The merged scenario (`map_v2`) still lists what it changed (`scenario_diff_macros`); call
+  through the `_pinned` snapshot, not through it.
+- Rollback: diff the snapshot against the base, then replay its definitions
+  (`CREATE OR REPLACE MACRO ...` from `old_definition`/`new_definition`) and rows in a new
+  scenario, review and merge it.
+- Keep snapshots while runs may use them; `scenario_drop` removes one for good.

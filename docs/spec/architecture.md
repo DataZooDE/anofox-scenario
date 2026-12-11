@@ -565,7 +565,9 @@ Design and rationale: [docs/design/scenario-macros.md](../design/scenario-macros
   `ScenarioMacros::PlanMerge` (rows whose definition differs from the origin; conflict = base
   differs from origin and from the scenario's definition) and apply them with the host
   catalog's `CreateFunction` / `DropEntry` in the merge's transaction. A merged scenario keeps its
-  rows: they are the frozen version record.
+  rows as the record of what it changed. `snapshot := name` then runs
+  `ScenarioLifecycle::CreateFrozenSnapshot` (materialized create + freeze) in the same
+  transaction: the pinned version runs attach.
 
 ---
 
