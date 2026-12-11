@@ -725,6 +725,26 @@ void RegisterVerb(ExtensionLoader &loader, TableFunctionSet set, string descript
 
 } // namespace
 
+void ScenarioLifecycle::ValidateName(const string &name) {
+	ValidateScenarioName(name);
+}
+
+void ScenarioLifecycle::CreateFrozenSnapshot(ClientContext &context, const string &name, const string &description) {
+	ValidateScenarioName(name);
+	LifecycleBindData bind_data;
+	bind_data.name = name;
+	bind_data.description = description;
+	bind_data.has_description = true;
+	bind_data.mode = "materialized";
+	ScenarioCreateVerb(context, bind_data);
+	auto &host_catalog = GetHostCatalog(context);
+	auto entry = ScenarioRegistry::Lookup(context, host_catalog, name);
+	if (!entry) {
+		throw InternalException("anofox_scenario: snapshot scenario '%s' was not created", name);
+	}
+	ScenarioRegistry::SetFrozen(context, host_catalog, entry->scenario_id, true);
+}
+
 void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 	{
 		// Two overloads that mean different things -- with and without a description --
