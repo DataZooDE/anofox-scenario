@@ -4,7 +4,8 @@ description: >
   Approved, signed-off versions and audit trails with the anofox_scenario DuckDB extension:
   freeze an approved plan, budget or forecast so later base changes cannot alter it, capture
   an approved what-if variant, show what changed since sign-off, log who corrected or revised
-  it and why, pin a version to a DuckLake snapshot, migrate a legacy v0.1 scenario database.
+  it and why, pin a version to a DuckLake snapshot, keep approved versions of SQL mapping
+  macros callable (run pinning), migrate a legacy v0.1 scenario database.
   Use when the user says approved, signed off, sign-off, baseline, frozen, locked, "as of" a
   date, "the version from March", audit trail or compliance record. Not for exploring new
   variants (anofox-scenario-what-if) or applying changes to the real tables
@@ -204,3 +205,40 @@ SELECT count(*) AS differences FROM scenario_diff('optimistic', 'optimistic_appr
 UPDATE demand SET qty = 0;                            -- the base moves on
 SELECT * FROM oa.demand ORDER BY ALL;                 -- still the approved variant
 ```
+
+## Mapping versions (macros)
+
+A merged scenario keeps the macro definitions it approved and stays frozen for good, so each
+merged mapping scenario is a version. A run records the version it starts with and calls the
+mapping through it, so a later merge does not change a run in flight:
+
+```sql
+-- doc-snippets: new session
+CREATE TABLE codes (src VARCHAR PRIMARY KEY, tgt VARCHAR);
+INSERT INTO codes VALUES ('AG', 'SP');
+CREATE MACRO map_code(c) AS (SELECT tgt FROM codes WHERE src = c);
+
+CALL scenario_create('map_v1');
+ATTACH 'map_v1' AS map_v1 (TYPE scenario);
+CREATE OR REPLACE MACRO map_v1.map_code(c) AS (SELECT tgt FROM codes WHERE src = upper(c));
+SELECT * FROM scenario_merge('map_v1');
+
+CALL scenario_create('map_v2');
+ATTACH 'map_v2' AS map_v2 (TYPE scenario);
+CREATE OR REPLACE MACRO map_v2.map_code(c) AS (SELECT lower(tgt) FROM codes WHERE src = upper(c));
+SELECT * FROM scenario_merge('map_v2');
+
+SELECT map_code('ag');          -- 'sp': the current version (v2)
+SELECT map_v1.map_code('ag');   -- 'SP': a run pinned to v1 keeps v1
+
+-- audit: what each version changed, and how the base moved since v1
+SELECT macro_name, change_type FROM scenario_diff_macros('map_v1');
+SELECT macro_name, change_type FROM scenario_diff_macros('map_v1', 'main');
+```
+
+- The pin covers the macros the version changed. Its tables (emptied by the merge) and the
+  macros it did not touch read the live base; to pin those too, start the run from a frozen
+  materialized scenario (it copies every table and macro).
+- Rollback: create a scenario, `CREATE OR REPLACE MACRO` with the old version's definition
+  (`new_definition` of `scenario_diff_macros('map_v1')`), review and merge it.
+- Keep versions while runs may use them; `scenario_drop` removes a version for good.

@@ -4,11 +4,12 @@ description: >
   Supplementary lookup for the anofox_scenario DuckDB extension, loaded alongside a workflow
   skill or when a scenario statement fails. Error message -> cause -> fix table; every
   signature and output column (scenario_create, scenario_list, scenario_diff,
-  scenario_diff_summary, scenario_merge_preview, scenario_merge, scenario_freeze,
+  scenario_diff_summary, scenario_diff_macros, scenario_merge_preview, scenario_merge, scenario_freeze,
   scenario_unfreeze, scenario_drop, scenario_refresh, scenario_migrate); settings (telemetry
   opt-out, suppression hash limit, internal writes); which base edits a merge does not
   detect; transactions; ATTACH ... (TYPE scenario) and USE; keyless tables, views, row
-  identity; which tables a scenario changed; using a scenario from Python; sharing one with
+  identity; macros in scenarios (CREATE / DROP MACRO, resolution, binding, pinned versions);
+  which tables a scenario changed; using a scenario from Python; sharing one with
   a colleague. Not a workflow on its own: plan variants -> anofox-scenario-what-if, dry run
   and merge -> anofox-scenario-safe-change, approved versions -> anofox-scenario-snapshot-audit.
 version: 2026.11.24
@@ -36,7 +37,10 @@ Rarer errors (`key_columns`, DuckLake pins, creation options, policy typos): [be
 |---|---|---|
 | `Scenario '…' not found` (any scenario function) | a typo, or `USE <scenario alias>` is active and the functions search the scenario catalog (also: empty `scenario_list()`, DDL error from `scenario_create`) | check `scenario_list()`; after `USE alias`, `USE <host db>` (`memory` or the file's stem); prefer `alias.t` |
 | `Scenario '…' not found in database '…'` (ATTACH) | not in the session's default database | create it, or `USE` the database holding it |
-| `DDL operations are not permitted in scenarios` | `CREATE` / `ALTER` / `DROP` on a scenario catalog | change the base schema ("Schema changes" below) |
+| `DDL operations are not permitted in scenarios` | `CREATE` / `ALTER` / `DROP` of a table, view, index, ... on a scenario catalog (macros are allowed) | change the base schema ("Schema changes" below) |
+| `Macro Function with name "…" already exists in scenario '…'` | `CREATE MACRO alias.m` while the scenario resolves `m` (its own or the base's) | `CREATE OR REPLACE MACRO` |
+| `Cannot merge scenario '…': … (macro conflict: '…' …)` | the base changed or dropped the macro since the scenario first touched it | compare with `scenario_diff_macros('main', '<s>')`, then `on_conflict := 'ours'` / `'theirs'` *(ask first)* |
+| `… macros branch only in scenarios over the host …` | macro DDL in a DuckLake-based scenario | draft the macro in a scenario over the host |
 | `Cannot … table '…': scenario '…' has unmerged changes to it` | base `DROP COLUMN` / `RENAME COLUMN` / column type change / `RENAME TO` / `DROP TABLE` on a table a scenario changed | merge the scenario (or drop it, *ask first*), then change the base; `ADD COLUMN` works anyway |
 | `Scenario '…' cannot use table '…'` | the base table changed shape without the extension loaded (another process, plain DuckDB) | for a gained column: `DETACH`, then `ATTACH` the scenario in autocommit; for a dropped/renamed/retyped column: restore it, or drop the scenario *(ask first)* |
 | `Cannot modify … with SQL` | SQL write/DDL on `__anofox_scenario` (also `IMPORT DATABASE` / `COPY FROM DATABASE` with scenarios) | use the functions; for restore/repair set `anofox_scenario_allow_internal_writes`, then `RESET` |
@@ -72,8 +76,9 @@ Every verb is a table function: `CALL f(...)` and `SELECT * FROM f(...)` both wo
 | `scenario_diff(scenario, table)` | `<key columns>, change_type, column_name, old_value, new_value` | Scenario vs. its origin. One row per changed column (`modified`) or per `added` / `removed` key; values as text, no values for `removed`. |
 | `scenario_diff(a, b, table)` | same | `old` = `a`, `new` = `b`; `'main'` = the base table (for a DuckLake scenario: at its pinned snapshot). |
 | `scenario_diff_summary(scenario)` | `table_name, rows_added, rows_modified, rows_removed` | One row per table the scenario wrote: "which tables did it touch". |
-| `scenario_merge_preview(scenario)` | `table_name, key, action, conflict` | No side effects. `key` as text; keyless tables list one row per copy, `key` = the whole row. |
-| `scenario_merge(scenario, on_conflict := 'abort'\|'ours'\|'theirs')` | `tables_changed, rows_applied, conflicts_resolved` | Applies the delta. On success: frozen, `merged_at` set, delta empty. An empty plan (preview lists no rows) is a no-op: `0, 0, 0`, the scenario stays open and unfrozen. A branch's merge includes its parent's changes. Referenced tables first. Drift exceptions below. |
+| `scenario_diff_macros(scenario)` / `scenario_diff_macros(a, b)` | `schema_name, macro_name, macro_type, change_type, old_definition, new_definition` | Macro changes vs. the origin, or between two sides (`'main'` or a scenario). A merged scenario still lists what it changed. |
+| `scenario_merge_preview(scenario)` | `table_name, key, action, conflict` | No side effects. `key` as text; keyless tables list one row per copy, `key` = the whole row. Macro changes: `table_name` NULL, `key` the macro, `action` `create macro` / `replace macro` / `drop macro`. |
+| `scenario_merge(scenario, on_conflict := 'abort'\|'ours'\|'theirs')` | `tables_changed, rows_applied, conflicts_resolved` | Applies the delta and the macro changes (each macro counts in `tables_changed`). On success: frozen, `merged_at` set, delta empty, macro definitions kept. An empty plan (preview lists no rows) is a no-op: `0, 0, 0`, the scenario stays open and unfrozen. A branch's merge includes its parent's changes. Referenced tables first. Drift exceptions below. |
 | `scenario_refresh(name, key_columns := MAP {...})` | `refreshed_tables` | Deprecated; only to declare `key_columns` for a keyless table not written yet. |
 | `scenario_migrate()` | `migrated_scenarios, migrated_snapshots` | One-way upgrade of a v0.1 database. |
 
@@ -115,9 +120,20 @@ scenario over the current base.
 
 Example: [behaviour.md](behaviour.md), "Transactions".
 
+## Macros
+
+`CREATE [OR REPLACE] MACRO alias.m(...)` and `DROP MACRO alias.m` work in a scenario and leave
+the base alone until the merge. `alias.m(...)` (or `m(...)` after `USE alias`) finds the
+scenario's definition, else the base's; a dropped one is gone. A macro resolved through a
+scenario reads the scenario's tables and macros (unqualified names only), so
+`alias.mapping()` is the dry run. After the merge the base macro reads the base. A merged
+scenario keeps its definitions: `v3.m(...)` still runs v3 after v4 is merged (run pinning).
+Materialized scenarios copy the base's macros at creation. Recipe: `anofox-scenario-safe-change`,
+"Mapping macros".
+
 ## Schema changes
 
-DDL inside a scenario is rejected; change the base instead. New base tables appear in delta
+DDL inside a scenario is rejected, except macros; change the base instead. New base tables appear in delta
 scenarios automatically (materialized ones keep their table set).
 
 - **`ALTER TABLE t ADD COLUMN`** on the base reaches every scenario, attached or not, also

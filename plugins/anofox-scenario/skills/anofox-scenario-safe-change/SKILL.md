@@ -7,9 +7,10 @@ description: >
   step, a backfill, a price change or a data fix; "test it on a copy / staging version
   first"; applying (merging) a scenario or a chosen plan variant to the real data; merge
   conflicts; undoing or rolling back a change applied by a scenario merge; SQL that already
-  uses (TYPE scenario) or scenario_merge. Row data only: schema migrations (ADD COLUMN, new
-  tables) cannot run inside a scenario because DDL is rejected; this skill says what to do
-  instead. Not for comparing plan variants (anofox-scenario-what-if) or keeping approved,
+  uses (TYPE scenario) or scenario_merge; drafting, dry-running and approving a new version of
+  a SQL mapping macro (CREATE OR REPLACE MACRO in a scenario). Schema migrations (ADD COLUMN,
+  new tables) cannot run inside a scenario because table DDL is rejected; this skill says what
+  to do instead. Not for comparing plan variants (anofox-scenario-what-if) or keeping approved,
   signed-off versions (anofox-scenario-snapshot-audit).
 version: 2026.11.24
 user-invocable: false
@@ -36,8 +37,8 @@ asked for exactly that). A committed merge has no undo button; see "Undo" in
 
 Decide these first; changing them later means a new scenario.
 
-1. **Schema change?** `ALTER` / `CREATE` inside a scenario fails with `DDL operations are not
-   permitted in scenarios`. For a migration that adds a column and backfills it, see
+1. **Schema change?** `ALTER` / `CREATE TABLE` inside a scenario fails with `DDL operations are
+   not permitted in scenarios` (macros are the exception, see "Mapping macros"). For a migration that adds a column and backfills it, see
    "Schema changes" in [recipes.md](recipes.md); tell the user this before starting.
 2. **Base:** the host database (default) or a DuckLake catalog (`base := 'lake'`, merge
    rules in [recipes.md](recipes.md)).
@@ -258,3 +259,45 @@ Worked example with the ancestor's preview: [recipes.md](recipes.md), "Merging a
 
 A branch of a *materialized* parent: base edits to rows it only inherited from the parent are
 not detected (reference skill, "Base edits a merge does not detect").
+
+## Mapping macros
+
+A mapping macro and its code table change together in one scenario, are dry-run together,
+reviewed and merged together (the merge approves the new version):
+
+```sql
+-- doc-snippets: new session
+CREATE TABLE uom (src VARCHAR PRIMARY KEY, iso VARCHAR);
+INSERT INTO uom VALUES ('ST', 'PCE'), ('KG', 'KGM');
+CREATE TABLE lines (id INTEGER PRIMARY KEY, unit VARCHAR);
+INSERT INTO lines VALUES (1, 'ST'), (2, 'kg'), (3, 'M');
+CREATE MACRO map_uom(u) AS (SELECT iso FROM uom WHERE src = u);
+CREATE MACRO mapped_lines() AS TABLE SELECT id, map_uom(unit) AS iso FROM lines;
+
+CALL scenario_create('uom_v2', 'case-insensitive units, add M');
+ATTACH 'uom_v2' AS u2 (TYPE scenario);
+INSERT INTO u2.uom VALUES ('M', 'MTR');
+CREATE OR REPLACE MACRO u2.map_uom(u) AS (SELECT iso FROM uom WHERE src = upper(u));
+
+-- dry run: the scenario's macros over the scenario's rows
+SELECT * FROM u2.mapped_lines() ORDER BY id;
+
+SELECT macro_name, change_type, old_definition, new_definition FROM scenario_diff_macros('uom_v2');
+SELECT * FROM scenario_merge_preview('uom_v2');
+```
+
+Show the user the definition diff and the dry-run result, then merge after their yes:
+
+```sql
+SELECT * FROM scenario_merge('uom_v2');
+SELECT * FROM mapped_lines() ORDER BY id;   -- the base now runs v2
+```
+
+- Write the macro with **unqualified** table names: through the scenario they read the
+  scenario's rows, after the merge the base's. `u2.uom` inside the body would keep pointing at
+  the scenario.
+- A macro **conflicts** when the base changed it since the scenario first touched it; the
+  preview flags it and the `on_conflict` policies work as for rows.
+- The merged scenario keeps its definitions and stays callable (`u2.map_uom(...)`): a run
+  that started on v2 can keep calling v2 after v3 is merged. Do not drop merged mapping
+  versions that runs may still use (`anofox-scenario-snapshot-audit`, "Mapping versions").

@@ -64,7 +64,8 @@ real catalog. Most of the design follows from that one choice:
   below), so host DML and scenario DML can share one transaction.
 
 The cost is that the catalog must present a *synthetic* schema mirroring the base, and must
-reject the operations that make no sense on a branch — which is why all DDL is refused.
+reject the operations that make no sense on a branch — which is why DDL is refused, except
+macro DDL (see *Macros*).
 
 ---
 
@@ -535,6 +536,39 @@ lake schema is changed through the lake.
 
 ---
 
+## Macros
+
+Design and rationale: [docs/design/scenario-macros.md](../design/scenario-macros.md).
+`catalog/scenario_macros.cpp` holds the overlay; `ScenarioSchemaEntry` exposes it.
+
+- **Storage.** `__anofox_scenario.scenario_macros` holds one row per (scenario, schema, name,
+  kind): the scenario's canonical `CREATE MACRO` statement (`definition`, NULL = dropped) and
+  the base's definition when the scenario first touched the name (`origin`, the macro
+  pre-image). Written through the DataTable API in the caller's transaction, like
+  `scenario_tables`; cached per transaction and connection in `ScenarioClientState`.
+- **Writes.** `ScenarioSchemaEntry::CreateFunction` / `DropEntry` accept `MACRO_ENTRY` and
+  `TABLE_MACRO_ENTRY` only (everything else still ends in `ThrowScenarioDDLError`), run
+  `BeginWrite` (frozen, read-only, single writer) and record the overlay transition. The binder
+  registers the scenario as the modified database for `CREATE`/`DROP`;
+  `ScenarioClientState::OnFinalizePrepare` demotes that to a read, as for 2.0 DML. A write bumps
+  `ScenarioClientState::macro_generation`, which `ScenarioCatalog::GetCatalogVersion` folds in.
+- **Lookups.** `LookupEntry` answers scalar/table function lookups: overlay row, else (overlay
+  scenarios over the host) the base macro. The entry is built per transaction
+  (`ScenarioTransaction::macro_entries`, retired when the generation or the host catalog version
+  changes) from a copy of the definition in which `BindMacroToScenario` qualifies unqualified
+  table/view references that name scenario tables and unqualified calls of macros the scenario
+  resolves with the scenario catalog. DuckDB binds macro bodies at the call site; the
+  qualification makes a scenario's macro read the scenario however it is called.
+- **Lifecycle.** Materialized creation copies the host's macros into the overlay
+  (`definition = origin`, no fall-through afterwards); branching copies the parent's rows; drop
+  deletes them. `scenario_merge_preview` / `scenario_merge` take their macro actions from
+  `ScenarioMacros::PlanMerge` (rows whose definition differs from the origin; conflict = base
+  differs from origin and from the scenario's definition) and apply them with the host
+  catalog's `CreateFunction` / `DropEntry` in the merge's transaction. A merged scenario keeps its
+  rows: they are the frozen version record.
+
+---
+
 ## Storage layout
 
 All state lives in the host database. That is what keeps a `.duckdb` file self-contained — copy
@@ -547,6 +581,9 @@ __anofox_scenario.registry_seq          id sequence
 __anofox_scenario.scenario_tables       scenario_id, table_name, key_columns VARCHAR[]
                                         (PK scenario_id, table_name): declared keys, created
                                         lazily by the first declaration
+__anofox_scenario.scenario_macros       scenario_id, schema_name, macro_name, macro_kind,
+                                        definition, origin, changed_at: the macro overlay
+                                        (see "Macros"), created by the first macro write
 __anofox_scenario.s<id>_delta_<table>   the changelog described above, created by the
                                         table's first write
 __anofox_scenario.s<id>_mat_<table>     base copies, for mode := 'materialized' (columns, NOT NULL/
@@ -805,6 +842,7 @@ anything else.
 | `catalog/scenario_update_delete.cpp` | Update/delete sinks, op-transition matrix |
 | `catalog/scenario_merge_into.cpp` | `MERGE INTO` support |
 | `catalog/scenario_delta.cpp` | Delta and materialized table management |
+| `catalog/scenario_macros.cpp` | Macro overlay: storage, resolution helpers, merge plan, `scenario_diff_macros` |
 | `catalog/scenario_registry.cpp` | Registry and `scenario_tables`, caller-transaction catalog ops, `ScenarioClientState` |
 | `catalog/scenario_internal_guard.cpp` | Rejects SQL that writes the internal schema (#55) |
 | `catalog/scenario_schema_change.cpp` | Base `ALTER`/`DROP TABLE` interception, internal-table shape checks and widening (#62) |
