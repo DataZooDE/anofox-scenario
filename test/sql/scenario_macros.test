@@ -605,3 +605,110 @@ SELECT * FROM scenario_merge_preview('s_schema');
 ----
 NULL	etl.twice	replace macro	false
 NULL	mapped_orders	drop table macro	false
+
+# --- run pinning: a merge can freeze the whole version as a materialized snapshot -------
+# (decided: a mapping version pins everything - its macros, the macros it did not change,
+# and its qualifier/code tables)
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS upper(trim(x));
+
+statement ok
+CALL scenario_create('v3', 'mapping v3');
+
+statement ok
+ATTACH 'v3' AS v3 (TYPE scenario);
+
+statement ok
+UPDATE v3.q SET tgt = 'SP3' WHERE src = 'AG';
+
+statement ok
+CREATE OR REPLACE MACRO v3.map_role(r) AS (SELECT tgt FROM q WHERE src = norm(r));
+
+query III
+SELECT * FROM scenario_merge('v3', snapshot := 'mapping_v3');
+----
+2	1	0
+
+query TT
+SELECT mode, frozen FROM scenario_list() WHERE name = 'mapping_v3';
+----
+materialized	true
+
+statement ok
+ATTACH 'mapping_v3' AS pin (TYPE scenario, READ_ONLY);
+
+# the next version changes a code row, the mapping macro and a helper macro v3 did not touch
+statement ok
+CALL scenario_create('v4');
+
+statement ok
+ATTACH 'v4' AS v4 (TYPE scenario);
+
+statement ok
+UPDATE v4.q SET tgt = 'SP4' WHERE src = 'AG';
+
+statement ok
+CREATE OR REPLACE MACRO v4.map_role(r) AS (SELECT lower(tgt) FROM q WHERE src = norm(r));
+
+query III
+SELECT * FROM scenario_merge('v4');
+----
+2	1	0
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS 'changed after v4';
+
+query T
+SELECT map_role('AG');
+----
+NULL
+
+# a run pinned to mapping_v3 keeps v3's macros, v3's helper macros and v3's code rows
+query T
+SELECT pin.map_role(' ag ');
+----
+SP3
+
+query T
+SELECT pin.norm(' ab ');
+----
+AB
+
+query IT
+SELECT * FROM pin.mapped_orders() ORDER BY id;
+----
+1	SP3
+2	SH
+3	BP
+
+# the snapshot is frozen: nothing can change the pinned version
+statement error
+CREATE OR REPLACE MACRO pin.norm(x) AS x;
+----
+<REGEX>:.*(read-only|frozen).*
+
+# the snapshot is created in the merge's transaction: a name clash merges nothing
+statement ok
+CALL scenario_create('v5');
+
+statement ok
+ATTACH 'v5' AS v5 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO v5.map_role(r) AS 'v5';
+
+statement error
+SELECT * FROM scenario_merge('v5', snapshot := 'mapping_v3');
+----
+<REGEX>:.*mapping_v3.*already exists.*
+
+query T
+SELECT name FROM scenario_list() WHERE name = 'v5' AND merged_at IS NULL;
+----
+v5
+
+statement error
+SELECT * FROM scenario_merge('v5', snapshot := 'bad name');
+----
+<REGEX>:.*Invalid scenario name.*
