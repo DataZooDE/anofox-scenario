@@ -1,6 +1,24 @@
 #include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
+#include "duckdb_compat/sql_ast.hpp"
 #include "catalog/scenario_registry.hpp"
+
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
@@ -118,6 +136,43 @@ void ScenarioSchemaEntry::Scan(ClientContext &context, CatalogType type,
 	// enumerated entry, it would only fall back to naming the scenario
 	// database as the writer (MarkHostWrite handles that case).
 	auto &scenario_catalog = GetScenarioCatalog();
+	auto macro_kind = ScenarioMacros::KindOf(type);
+	if (!macro_kind.empty()) {
+		// the macros the scenario resolves (duckdb_functions()): its overlay
+		// plus the base's macros it does not shadow. Names first, entries
+		// afterwards: building an entry looks up tables and macros, which
+		// must not happen under the base schema's scan lock
+		if (!scenario_catalog.base_catalog_name.empty()) {
+			return;
+		}
+		auto &host = scenario_catalog.GetHostCatalog(context);
+		auto schema_name = dc::Str(name);
+		case_insensitive_set_t names;
+		if (scenario_catalog.mat_base_scenario_id < 0) {
+			auto base_schema = host.GetSchema(context, dc::Ident(schema_name), OnEntryNotFound::RETURN_NULL);
+			if (base_schema && schema_name != ScenarioRegistry::SCHEMA_NAME) {
+				auto expected = macro_kind == "table" ? CatalogType::TABLE_MACRO_ENTRY : CatalogType::MACRO_ENTRY;
+				base_schema->Scan(context, type, [&](CatalogEntry &entry) {
+					if (entry.type == expected && !entry.internal && !entry.temporary) {
+						names.insert(dc::Str(entry.name));
+					}
+				});
+			}
+		}
+		auto rows = ScenarioMacros::Load(context, host, scenario_catalog.scenario_id);
+		for (auto &row : *rows) {
+			if (row.kind == macro_kind && StringUtil::CIEquals(row.schema_name, schema_name) && row.has_definition) {
+				names.insert(row.macro_name);
+			}
+		}
+		for (auto &macro_name : names) {
+			auto entry = GetOrCreateMacroEntry(context, macro_name, macro_kind);
+			if (entry) {
+				callback(*entry);
+			}
+		}
+		return;
+	}
 	if (type == CatalogType::VIEW_ENTRY) {
 		// Views are mirrored live from the base in both modes (their SQL
 		// rebinds against the scenario's tables at query time)
@@ -193,6 +248,16 @@ void ScenarioSchemaEntry::Scan(CatalogType type, const std::function<void(Catalo
 optional_ptr<CatalogEntry> ScenarioSchemaEntry::LookupEntry(CatalogTransaction transaction,
                                                             const EntryLookupInfo &lookup_info) {
 	auto type = lookup_info.GetCatalogType();
+	auto macro_kind = ScenarioMacros::KindOf(type);
+	if (!macro_kind.empty()) {
+		// a function name: the scenario's macro, else the base's (the
+		// built-in functions live in the system catalog and are not mirrored)
+		if (!transaction.context) {
+			return nullptr;
+		}
+		ScenarioClientState::Get(*transaction.context);
+		return GetOrCreateMacroEntry(*transaction.context, dc::Str(lookup_info.GetEntryName()), macro_kind);
+	}
 	if (type != CatalogType::TABLE_ENTRY && type != CatalogType::VIEW_ENTRY) {
 		return nullptr;
 	}
@@ -237,7 +302,219 @@ optional_ptr<CatalogEntry> ScenarioSchemaEntry::LookupEntry(CatalogTransaction t
 }
 
 //===----------------------------------------------------------------------===//
-// DDL: uniformly rejected
+// Macros (docs/design/scenario-macros.md)
+//===----------------------------------------------------------------------===//
+
+bool ScenarioSchemaEntry::ResolveMacro(ClientContext &context, const string &macro_name, const string &kind,
+                                       unique_ptr<CreateMacroInfo> *out) {
+	auto &scenario_catalog = GetScenarioCatalog();
+	if (!scenario_catalog.base_catalog_name.empty()) {
+		return false; // scenarios over another catalog carry no macros
+	}
+	auto &host = scenario_catalog.GetHostCatalog(context);
+	auto schema_name = dc::Str(name);
+	auto rows = ScenarioMacros::Load(context, host, scenario_catalog.scenario_id);
+	auto row = ScenarioMacros::Find(*rows, schema_name, macro_name, kind);
+	if (row) {
+		// the overlay wins; a dropped macro hides the base's
+		if (!row->has_definition) {
+			return false;
+		}
+		if (out) {
+			*out = ScenarioMacros::Parse(context, row->definition);
+		}
+		return true;
+	}
+	if (scenario_catalog.mat_base_scenario_id >= 0) {
+		// materialized scenarios copied the base's macros at creation
+		return false;
+	}
+	auto base = ScenarioMacros::GetBaseMacro(context, host, schema_name, macro_name, kind);
+	if (!base) {
+		return false;
+	}
+	if (out) {
+		*out = unique_ptr_cast<CreateInfo, CreateMacroInfo>(base->GetInfo());
+	}
+	return true;
+}
+
+optional_ptr<CatalogEntry> ScenarioSchemaEntry::GetOrCreateMacroEntry(ClientContext &context,
+                                                                      const string &macro_name, const string &kind) {
+	auto &scenario_catalog = GetScenarioCatalog();
+	if (!scenario_catalog.base_catalog_name.empty()) {
+		return nullptr;
+	}
+	auto &transaction = scenario_catalog.GetScenarioTransaction(context);
+	idx_t generation = ScenarioClientState::Get(context).macro_generation.load();
+	auto host_version_opt = scenario_catalog.GetHostCatalog(context).GetCatalogVersion(context);
+	idx_t host_version = host_version_opt.IsValid() ? host_version_opt.GetIndex() : 0;
+	auto key = kind + ":" + dc::Str(name) + "." + StringUtil::Lower(macro_name);
+	auto cached = transaction.FindMacroEntry(key, generation, host_version);
+	if (cached) {
+		return cached;
+	}
+	unique_ptr<CreateMacroInfo> info;
+	if (!ResolveMacro(context, macro_name, kind, &info)) {
+		return nullptr;
+	}
+	auto entry_name = dc::CreateTarget(*info)[2];
+	if (entry_name.empty()) {
+		entry_name = macro_name;
+	}
+	BindMacroToScenario(context, *info);
+	dc::SetQualifiedName(*info, dc::Str(scenario_catalog.GetName()), dc::Str(name), entry_name);
+	info->temporary = false;
+	info->internal = false;
+	unique_ptr<CatalogEntry> entry;
+	if (info->type == CatalogType::TABLE_MACRO_ENTRY) {
+		entry = make_uniq<TableMacroCatalogEntry>(scenario_catalog, *this, *info);
+	} else {
+		entry = make_uniq<ScalarMacroCatalogEntry>(scenario_catalog, *this, *info);
+	}
+	return &transaction.PublishMacroEntry(key, std::move(entry), generation, host_version);
+}
+
+namespace {
+
+//! The names a macro body references, collected before any is qualified
+struct MacroBodyNames {
+	//! CTE names anywhere in the body: a reference to one is never a table
+	case_insensitive_set_t cte_names;
+	vector<reference<BaseTableRef>> tables;
+	vector<reference<FunctionExpression>> calls;
+	//! the calls that are table functions (FROM f(...))
+	unordered_set<const FunctionExpression *> table_calls;
+
+	void AddCTEs(QueryNode &node) {
+		for (auto &cte : node.cte_map.map) {
+			cte_names.insert(dc::Str(cte.first));
+		}
+	}
+	void Node(QueryNode &node) {
+		AddCTEs(node);
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node, [&](unique_ptr<ParsedExpression> &child) { Expr(child); }, [&](TableRef &ref) { Ref(ref); });
+	}
+	void Ref(TableRef &ref) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE:
+			tables.push_back(ref.Cast<BaseTableRef>());
+			break;
+		case TableReferenceType::TABLE_FUNCTION: {
+			auto &function_ref = ref.Cast<TableFunctionRef>();
+			if (function_ref.function && function_ref.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				table_calls.insert(&function_ref.function->Cast<FunctionExpression>());
+			}
+			break;
+		}
+		case TableReferenceType::SUBQUERY: {
+			auto &subquery_ref = ref.Cast<SubqueryRef>();
+			if (subquery_ref.subquery && subquery_ref.subquery->node) {
+				AddCTEs(*subquery_ref.subquery->node);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+	void Expr(unique_ptr<ParsedExpression> &expr) {
+		if (!expr) {
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			calls.push_back(expr->Cast<FunctionExpression>());
+		} else if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = dc::Subquery(expr->Cast<SubqueryExpression>());
+			if (subquery && subquery->node) {
+				Node(*subquery->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr,
+		                                            [&](unique_ptr<ParsedExpression> &child) { Expr(child); });
+	}
+};
+
+} // namespace
+
+void ScenarioSchemaEntry::BindMacroToScenario(ClientContext &context, CreateMacroInfo &info) {
+	// DuckDB binds a macro body at the call site. A macro the scenario hands
+	// out must read the scenario instead - its rows and its macros - however
+	// it is called, so the names in the body that the scenario resolves are
+	// qualified with it. Qualified names and names the scenario does not
+	// resolve (built-ins, CTEs, files, other catalogs) are left alone
+	MacroBodyNames names;
+	for (auto &function : info.macros) {
+		if (function->type == MacroType::SCALAR_MACRO) {
+			names.Expr(function->Cast<ScalarMacroFunction>().expression);
+		} else if (function->type == MacroType::TABLE_MACRO) {
+			auto &query_node = function->Cast<TableMacroFunction>().query_node;
+			if (query_node) {
+				names.Node(*query_node);
+			}
+		}
+		for (auto &parameter : function->default_parameters) {
+			names.Expr(parameter.second);
+		}
+	}
+	auto catalog_name = dc::Str(GetScenarioCatalog().GetName());
+	auto schema_name = dc::Str(name);
+	auto catalog_transaction = catalog.GetCatalogTransaction(context);
+	for (auto &table_ref : names.tables) {
+		auto target = scenario_compat::RefTarget(table_ref.get());
+		if (!target[0].empty() || !target[1].empty() || names.cte_names.count(target[2])) {
+			continue;
+		}
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, dc::EntryName(target[2]));
+		if (LookupEntry(catalog_transaction, lookup)) {
+			scenario_compat::SetRefQualifier(table_ref.get(), catalog_name, schema_name);
+		}
+	}
+	for (auto &call_ref : names.calls) {
+		auto &call = call_ref.get();
+		auto target = scenario_compat::RefTarget(call);
+		if (!target[0].empty() || !target[1].empty()) {
+			continue;
+		}
+		auto kind = names.table_calls.count(&call) ? "table" : "scalar";
+		if (ResolveMacro(context, target[2], kind, nullptr)) {
+			scenario_compat::SetRefQualifier(call, catalog_name, schema_name);
+		}
+	}
+}
+
+void ScenarioSchemaEntry::WriteMacro(ClientContext &context, const char *operation, const string &macro_name,
+                                     const string &kind, bool has_definition, const string &definition) {
+	auto &scenario_catalog = GetScenarioCatalog();
+	if (!scenario_catalog.base_catalog_name.empty()) {
+		throw NotImplementedException("Cannot %s in scenario '%s': macros branch only in scenarios over the host "
+		                              "database, not over '%s'",
+		                              operation, scenario_catalog.scenario_name, scenario_catalog.base_catalog_name);
+	}
+	// frozen, read-only and single-writer checks; the write lands in the host
+	scenario_catalog.BeginWrite(context, operation,
+	                            DatabaseModificationType::INSERT_DATA | DatabaseModificationType::DELETE_DATA |
+	                                DatabaseModificationType::CREATE_CATALOG_ENTRY);
+	auto &host = scenario_catalog.GetHostCatalog(context);
+	auto schema_name = dc::Str(name);
+	// the pre-image: the base's definition as the scenario sees it now
+	// (materialized scenarios hold theirs in the overlay already)
+	bool has_origin = false;
+	string origin;
+	if (scenario_catalog.mat_base_scenario_id < 0) {
+		auto base = ScenarioMacros::GetBaseMacro(context, host, schema_name, macro_name, kind);
+		if (base) {
+			has_origin = true;
+			origin = ScenarioMacros::Render(base->GetInfo()->Cast<CreateMacroInfo>(), dc::Str(base->name));
+		}
+	}
+	ScenarioMacros::Write(context, host, scenario_catalog.scenario_id, schema_name, macro_name, kind, has_definition,
+	                      definition, has_origin, origin);
+}
+
+//===----------------------------------------------------------------------===//
+// DDL: rejected, except CREATE [OR REPLACE] MACRO / DROP MACRO
 //===----------------------------------------------------------------------===//
 
 optional_ptr<CatalogEntry> ScenarioSchemaEntry::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
@@ -247,7 +524,25 @@ optional_ptr<CatalogEntry> ScenarioSchemaEntry::CreateIndex(CatalogTransaction t
 
 optional_ptr<CatalogEntry> ScenarioSchemaEntry::CreateFunction(CatalogTransaction transaction,
                                                                CreateFunctionInfo &info) {
-	ThrowScenarioDDLError(GetScenarioCatalog());
+	if ((info.type != CatalogType::MACRO_ENTRY && info.type != CatalogType::TABLE_MACRO_ENTRY) ||
+	    !transaction.context) {
+		ThrowScenarioDDLError(GetScenarioCatalog());
+	}
+	auto &context = *transaction.context;
+	auto &macro_info = info.Cast<CreateMacroInfo>();
+	auto macro_name = dc::CreateTarget(macro_info)[2];
+	auto kind = ScenarioMacros::KindOfMacroType(info.type);
+	if (ResolveMacro(context, macro_name, kind, nullptr)) {
+		if (info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
+			throw CatalogException("Macro Function with name \"%s\" already exists in scenario '%s'!", macro_name,
+			                       GetScenarioCatalog().scenario_name);
+		}
+		if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+			return nullptr;
+		}
+	}
+	WriteMacro(context, "CREATE MACRO", macro_name, kind, true, ScenarioMacros::Render(macro_info, macro_name));
+	return nullptr;
 }
 
 optional_ptr<CatalogEntry> ScenarioSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -289,7 +584,19 @@ optional_ptr<CatalogEntry> ScenarioSchemaEntry::CreateType(CatalogTransaction tr
 }
 
 void ScenarioSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	ThrowScenarioDDLError(GetScenarioCatalog());
+	if (info.type != CatalogType::MACRO_ENTRY && info.type != CatalogType::TABLE_MACRO_ENTRY) {
+		ThrowScenarioDDLError(GetScenarioCatalog());
+	}
+	auto macro_name = dc::CreateTarget(info)[2];
+	auto kind = ScenarioMacros::KindOfMacroType(info.type);
+	if (!ResolveMacro(context, macro_name, kind, nullptr)) {
+		if (info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+			throw CatalogException("Macro Function with name %s does not exist in scenario '%s'!", macro_name,
+			                       GetScenarioCatalog().scenario_name);
+		}
+		return;
+	}
+	WriteMacro(context, "DROP MACRO", macro_name, kind, false, string());
 }
 
 void ScenarioSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {

@@ -2,6 +2,7 @@
 
 #include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -333,6 +334,16 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 		        DatabaseModificationType::DROP_CATALOG_ENTRY | DatabaseModificationType::INSERT_DATA);
 	}
 
+	// macros (docs/design/scenario-macros.md): a materialized scenario keeps
+	// the base's macros as of now, like its tables; a branch inherits its
+	// parent's macro overlay, like its deltas
+	if (bind_data.mode == "materialized" && effective_base.empty()) {
+		ScenarioMacros::SnapshotBase(context, host_catalog, entry.scenario_id);
+	}
+	if (parent) {
+		ScenarioMacros::CopyAll(context, host_catalog, parent->scenario_id, entry.scenario_id);
+	}
+
 	for (auto &base_table : base_tables) {
 		auto logical_name = ScenarioDelta::LogicalName(base_table.get());
 		if (bind_data.mode == "materialized") {
@@ -441,6 +452,7 @@ void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data
 	                                             DatabaseModificationType::DROP_CATALOG_ENTRY |
 	                                                 DatabaseModificationType::DELETE_DATA);
 	DropDeltaTables(context, host_catalog, entry->scenario_id);
+	ScenarioMacros::DeleteAll(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::DeleteDeclaredKeys(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::Delete(context, host_catalog, entry->scenario_id);
 }

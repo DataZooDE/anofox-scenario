@@ -17,6 +17,7 @@
 #include "lifecycle/scenario_lifecycle.hpp"
 
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_dml.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -388,6 +389,16 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 		       "CASE WHEN d._op = 'I' THEN " +
 		       exists_clause + " WHEN d._op = 'U' THEN (NOT " + exists_clause + " OR " + drift_clause +
 		       ") ELSE " + drift_clause + " END AS conflict FROM " + delta_ref + " d";
+	}
+	// macro changes (docs/design/scenario-macros.md): one row each, with no
+	// table_name; the conflict mirrors scenario_merge's macro check
+	for (auto &action : ScenarioMacros::PlanMerge(context, host, *entry)) {
+		if (!sql.empty()) {
+			sql += " UNION ALL ";
+		}
+		sql += "SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(" + QML(action.key) + " AS VARCHAR) AS key, CAST(" +
+		       QML(action.action) + " AS VARCHAR) AS action, " + (action.conflict ? "true" : "false") +
+		       " AS conflict";
 	}
 	if (sql.empty()) {
 		sql = "SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(NULL AS VARCHAR) AS key, CAST(NULL AS VARCHAR) AS "
@@ -949,14 +960,34 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	// scenario open - not frozen, merged_at NULL, deltas untouched
 	// the deltas must still fit the base's columns (#62)
 	CheckMergeShapes(context, host, *entry, true);
-	bool has_plan = ScenarioHasMergePlan(context, host, *entry);
+	// macro changes merge together with the rows (docs/design/scenario-macros.md)
+	auto macro_actions = ScenarioMacros::PlanMerge(context, host, *entry);
+	bool has_plan = ScenarioHasMergePlan(context, host, *entry) || !macro_actions.empty();
 	if (!has_plan && entry->base_catalog.empty()) {
 		emit_counts(0, 0, 0);
 		return;
 	}
+	if (bind_data.policy == MergeConflictPolicy::ABORT) {
+		// before anything is written
+		for (auto &action : macro_actions) {
+			if (action.conflict) {
+				throw ConstraintException(
+				    "Cannot merge scenario '%s': the base changed underneath it (macro conflict: '%s' changed in the "
+				    "base since the scenario first touched it). Rerun with on_conflict := 'ours' (scenario wins) or "
+				    "'theirs' (base wins)",
+				    dc::Str(bind_data.name), action.key);
+			}
+		}
+	}
 	MetaTransaction::Get(context).ModifyDatabase(
 	    host.GetAttached(), DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA |
 	                            DatabaseModificationType::DELETE_DATA);
+
+	if (!macro_actions.empty()) {
+		MetaTransaction::Get(context).ModifyDatabase(host.GetAttached(),
+		                                             DatabaseModificationType::CREATE_CATALOG_ENTRY |
+		                                                 DatabaseModificationType::DROP_CATALOG_ENTRY);
+	}
 
 	idx_t tables_changed = 0;
 	idx_t rows_applied = 0;
@@ -1526,6 +1557,20 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		if (pre_table) {
 			DeleteAllRows(context, pre_table->Cast<DuckTableEntry>());
 		}
+	}
+
+	// macros: CREATE OR REPLACE / DROP in the host, in this transaction. The
+	// scenario keeps its overlay rows: a merged scenario is the frozen record
+	// of the definitions it approved (and stays callable as that version)
+	for (auto &action : macro_actions) {
+		if (action.conflict) {
+			conflicts_resolved++;
+			if (bind_data.policy == MergeConflictPolicy::THEIRS) {
+				continue;
+			}
+		}
+		ScenarioMacros::Apply(context, host, action);
+		tables_changed++;
 	}
 
 	ScenarioRegistry::MarkMerged(context, host, entry->scenario_id);

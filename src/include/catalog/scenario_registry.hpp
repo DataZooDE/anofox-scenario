@@ -12,6 +12,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "catalog/scenario_macros.hpp"
 
 namespace duckdb {
 
@@ -155,6 +156,19 @@ public:
 	                                               const std::function<DeclaredKeys()> &load);
 	void Invalidate(ClientContext &context, Catalog &host_catalog, int64_t scenario_id);
 
+	//! The macro overlay rows of one scenario (ScenarioMacros), cached like the
+	//! declared keys: a function lookup through a scenario consults them, and
+	//! after USE <scenario> that is every function name of every statement
+	using MacroRows = vector<ScenarioMacroRow>;
+	shared_ptr<const MacroRows> GetMacroRows(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,
+	                                         const std::function<MacroRows()> &load);
+	//! A macro write of this connection: drop the cached rows and bump the
+	//! generation, so cached macro entries are rebuilt and prepared
+	//! statements rebind (ScenarioCatalog::GetCatalogVersion)
+	void InvalidateMacros(ClientContext &context, Catalog &host_catalog, int64_t scenario_id);
+	//! Bumped by every macro write of this connection
+	atomic<idx_t> macro_generation {0};
+
 	//! Write attribution (#31): a scenario writes only the HOST database (its
 	//! sinks register it at execution, ScenarioCatalog::MarkHostWrite), so a
 	//! DML statement must not register the scenario catalog as a modified
@@ -177,6 +191,7 @@ private:
 	mutex cache_lock;
 	transaction_t cache_transaction = DConstants::INVALID_INDEX;
 	map<pair<idx_t, int64_t>, shared_ptr<const DeclaredKeys>> cache;
+	map<pair<idx_t, int64_t>, shared_ptr<const MacroRows>> macro_cache;
 	void ResetIfStale(ClientContext &context);
 };
 

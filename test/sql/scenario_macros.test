@@ -196,7 +196,7 @@ ALTER TABLE v1.q ADD COLUMN c INTEGER;
 
 # --- diff ----------------------------------------------------------------------------
 
-query TTTTBB rowsort
+query TTTTTT rowsort
 SELECT schema_name, macro_name, macro_type, change_type, old_definition IS NULL, new_definition IS NULL
 FROM scenario_diff_macros('v1');
 ----
@@ -204,7 +204,7 @@ main	legacy_code	macro	removed	false	true
 main	map_role	macro	modified	false	false
 main	role_label	macro	added	true	false
 
-query BB
+query TT
 SELECT contains(old_definition, 'norm'), contains(new_definition, 'norm')
 FROM scenario_diff_macros('v1') WHERE macro_name = 'map_role';
 ----
@@ -227,7 +227,7 @@ role_label	removed
 
 # --- merge preview: rows and macros, no conflicts yet ---------------------------------
 
-query TTTB rowsort
+query TTTT rowsort
 SELECT * FROM scenario_merge_preview('v1');
 ----
 NULL	legacy_code	drop macro	false
@@ -405,7 +405,7 @@ CREATE OR REPLACE MACRO c1.norm(x) AS lower(trim(x));
 statement ok
 CREATE OR REPLACE MACRO norm(x) AS trim(x);
 
-query TTTB
+query TTTT
 SELECT * FROM scenario_merge_preview('c1');
 ----
 NULL	norm	replace macro	true
@@ -466,7 +466,7 @@ CREATE OR REPLACE MACRO c3.norm(x) AS trim(x);
 statement ok
 CREATE OR REPLACE MACRO norm(x) AS trim(x);
 
-query TTTB
+query TTTT
 SELECT * FROM scenario_merge_preview('c3');
 ----
 NULL	norm	replace macro	false
@@ -487,7 +487,7 @@ CREATE OR REPLACE MACRO c4.helper() AS 2;
 statement ok
 DROP MACRO helper;
 
-query TTTB
+query TTTT
 SELECT * FROM scenario_merge_preview('c4');
 ----
 NULL	helper	replace macro	true
@@ -563,4 +563,45 @@ WHERE NOT EXISTS (SELECT 1 FROM __anofox_scenario.registry r WHERE r.scenario_id
 statement error
 DELETE FROM __anofox_scenario.scenario_macros;
 ----
-<REGEX>:.*Cannot modify schema __anofox_scenario with SQL.*
+<REGEX>:.*Cannot modify __anofox_scenario.scenario_macros with SQL.*
+
+# --- macros of other schemas, table macros ----------------------------------------------
+
+statement ok
+CREATE SCHEMA etl;
+
+statement ok
+CREATE MACRO etl.twice(x) AS x * 2;
+
+statement ok
+CALL scenario_create('s_schema');
+
+statement ok
+ATTACH 's_schema' AS ss (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO ss.etl.twice(x) AS x * 3;
+
+query II
+SELECT ss.etl.twice(2), etl.twice(2);
+----
+6	4
+
+statement ok
+DROP MACRO TABLE ss.mapped_orders;
+
+statement error
+SELECT * FROM ss.mapped_orders();
+----
+<REGEX>:.*mapped_orders.*
+
+query I
+SELECT count(*) FROM mapped_orders();
+----
+3
+
+query TTTT rowsort
+SELECT * FROM scenario_merge_preview('s_schema');
+----
+NULL	etl.twice	replace macro	false
+NULL	mapped_orders	drop table macro	false

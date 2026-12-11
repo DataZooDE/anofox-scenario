@@ -165,7 +165,11 @@ optional_idx ScenarioCatalog::GetCatalogVersion(ClientContext &context) {
 	auto host_version = GetHostCatalog(context).GetCatalogVersion(context);
 	auto &transaction = GetScenarioTransaction(context);
 	idx_t base = host_version.IsValid() ? host_version.GetIndex() : 0;
-	return optional_idx(base * 1000003ULL + transaction.serial);
+	// a macro write of this connection (CREATE OR REPLACE MACRO in a
+	// scenario) changes no host catalog entry, only the macro overlay:
+	// statements prepared before it must rebind too
+	idx_t macro_generation = ScenarioClientState::Get(context).macro_generation.load();
+	return optional_idx((base * 1000003ULL + transaction.serial) * 1009ULL + macro_generation);
 }
 
 bool ScenarioCatalog::InMemory() {

@@ -20,6 +20,7 @@
 
 namespace duckdb {
 
+class CreateMacroInfo;
 class DuckTableEntry;
 class ScenarioCatalog;
 class ScenarioSchemaEntry;
@@ -68,6 +69,18 @@ public:
 	                           bool enumeration = false);
 	//! Entries replaced by ReplaceEntry, kept alive for the transaction
 	vector<unique_ptr<CatalogEntry>> retired_entries;
+	//! Macro entries resolved through this scenario (overlay or base), keyed
+	//! "<kind>:<schema>.<name>". Valid for one macro generation of the
+	//! connection and one host catalog version: a macro write or a base
+	//! change retires them (plans bound earlier may still hold them)
+	case_insensitive_map_t<unique_ptr<CatalogEntry>> macro_entries;
+	idx_t macro_entries_generation = 0;
+	idx_t macro_entries_host_version = 0;
+	//! The cached macro entry for key, if still valid
+	optional_ptr<CatalogEntry> FindMacroEntry(const string &key, idx_t generation, idx_t host_version);
+	//! Publish a macro entry (see PublishEntry)
+	CatalogEntry &PublishMacroEntry(const string &key, unique_ptr<CatalogEntry> entry, idx_t generation,
+	                                idx_t host_version);
 	//! Process-unique id of this transaction; feeds ScenarioCatalog::GetCatalogVersion
 	idx_t serial;
 };
@@ -164,6 +177,13 @@ public:
 
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
+	//! Macros (docs/design/scenario-macros.md): true when the scenario resolves
+	//! a macro of this schema with the given name and kind ("scalar" /
+	//! "table"); with out set, its definition with the scenario's binding
+	//! applied is returned there
+	bool ResolveMacro(ClientContext &context, const string &macro_name, const string &kind,
+	                  unique_ptr<CreateMacroInfo> *out);
+
 	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table) override;
 	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) override;
@@ -194,6 +214,16 @@ private:
 	                                      const string &logical_name, bool for_binding = true);
 	//! Mirror a base view so its SQL rebinds against the scenario's tables
 	CatalogEntry &GetOrCreateViewEntry(ClientContext &context, ViewCatalogEntry &base_view);
+	//! The macro entry the scenario resolves for (name, kind), if any
+	optional_ptr<CatalogEntry> GetOrCreateMacroEntry(ClientContext &context, const string &macro_name,
+	                                                 const string &kind);
+	//! Qualify the names in a macro body that the scenario resolves: tables
+	//! and views of the scenario, and its macros (see the design note)
+	void BindMacroToScenario(ClientContext &context, CreateMacroInfo &info);
+	//! CREATE [OR REPLACE] MACRO / DROP MACRO: record the change in the
+	//! scenario's macro overlay
+	void WriteMacro(ClientContext &context, const char *operation, const string &macro_name, const string &kind,
+	                bool has_definition, const string &definition);
 	//! The delta/mat naming key (ScenarioDelta::LogicalName): plain for main,
 	//! '<schema>.<table>' otherwise, parts with a '.' double-quoted
 	string QualifiedName(const string &table_name) const;
