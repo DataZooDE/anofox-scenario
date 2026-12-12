@@ -57,7 +57,7 @@ Decide these first; changing them later means a new scenario.
 - **A successful merge closes the scenario:** frozen, `merged_at` set (`scenario_list()`),
   delta empty, a second merge fails. Its diff is empty afterwards, so save a record first.
 - **An empty plan is a no-op:** if the preview lists no rows, `scenario_merge` returns
-  `0, 0, 0` and the scenario stays open and unfrozen, `merged_at` NULL.
+  `0, 0, 0, 0` and the scenario stays open and unfrozen, `merged_at` NULL.
 - **Merge refuses while branches exist or while frozen.** A merged branch counts until it is
   dropped.
 - **Merging a branch applies its parent's changes too.**
@@ -147,7 +147,7 @@ Put this to the user before merging:
 SELECT * FROM scenario_merge('price_import_2026_03');
 ```
 
-It returns `tables_changed`, `rows_applied`, `conflicts_resolved`. The base now holds the
+It returns `tables_changed`, `rows_applied`, `conflicts_resolved`, `macros_changed`. The base now holds the
 change, and the scenario shows `merged_at`:
 
 ```sql
@@ -298,5 +298,6 @@ SELECT * FROM mapped_lines() ORDER BY id;   -- the base now runs v2
   the scenario.
 - A macro **conflicts** when the base changed it since the scenario first touched it; the
   preview flags it and the `on_conflict` policies work as for rows.
-- To pin the approved version for the runs that use it, merge with
-  `snapshot := 'uom_v2_pinned'` (`anofox-scenario-snapshot-audit`, "Mapping versions").
+- To pin the approved version for the runs that use it, keep mappings in a schema of their
+  own and merge with `snapshot := 'uom_v2_pinned', snapshot_schema := '<schema>'`
+  (`anofox-scenario-snapshot-audit`, "Mapping versions").

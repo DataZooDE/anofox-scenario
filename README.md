@@ -213,9 +213,10 @@ SELECT macro_name, change_type FROM scenario_diff_macros('mapping_v2');
 SELECT * FROM scenario_merge('mapping_v2');   -- rows and macro, one transaction
 ```
 
-To pin a version for the runs that use it, merge with `snapshot := 'mapping_v2_pinned'`: the
-base right after the merge (every table and macro) is frozen as a materialized scenario that
-runs attach read-only, so later merges never change a run in flight. See
+To pin a version for the runs that use it, keep the mapping in a schema of its own and merge
+with `snapshot := 'mapping_v2_pinned', snapshot_schema := 'mapping'`: that schema's tables and
+macros, right after the merge, are frozen as a materialized scenario that runs attach
+read-only, so later merges never change a run in flight. See
 [Macros in the API reference](docs/API_REFERENCE.md) and the
 [design note](docs/design/scenario-macros.md).
 
@@ -335,7 +336,7 @@ of rows: every column is the identity and a changed row shows as `removed` + `ad
 | Function | Description |
 |----------|-------------|
 | `SELECT * FROM scenario_merge_preview(scenario)` | Planned actions: `table_name, key, action, conflict`. Streaming, no side effects; macro changes have `table_name` NULL |
-| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name])` | Apply the delta to the base; `snapshot` also freezes the result as a materialized scenario (a pinned version). `abort` (default) throws on conflict; `ours` = scenario wins; `theirs` = base wins. On success the scenario ends frozen with an empty delta; a scenario with nothing to merge is a no-op and stays open |
+| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name], [snapshot_schema := schema])` | Apply the delta to the base; returns `tables_changed, rows_applied, conflicts_resolved, macros_changed`. `snapshot` also freezes one schema of the result as a materialized scenario (a pinned version). `abort` (default) throws on conflict; `ours` = scenario wins; `theirs` = base wins. On success the scenario ends frozen with an empty delta; a scenario with nothing to merge is a no-op and stays open |
 
 ### Snapshots and Audit Notes
 

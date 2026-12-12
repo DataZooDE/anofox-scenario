@@ -147,8 +147,9 @@ the rows, so a failure rolls back both:
   the scenario dropped it);
 - `theirs` leaves the base macro alone.
 
-Counts: `tables_changed` counts each applied macro as one changed object (the result keeps its
-three columns), `conflicts_resolved` counts one per conflicting macro. A scenario whose only
+Counts: a fourth result column, `macros_changed`, counts the applied macro changes (decided in
+review; `tables_changed` counts tables only), `conflicts_resolved` counts one per conflicting
+macro as for rows. A scenario whose only
 change is a macro has a merge plan, so it is merged and frozen, not treated as an empty merge.
 
 ## Freeze, versions and run pinning
@@ -158,27 +159,36 @@ change is a macro has a merge plan, so it is merged and frozen, not treated as a
   is frozen for good (`scenario_unfreeze` refuses), so its overlay is an immutable record of the
   approved definitions: `scenario_diff_macros('<merged>')` still shows what it changed, and
   `scenario_diff_macros('main', '<merged>')` shows how the base has moved since.
-- **Run pinning (decided: a version pins everything).** A run must keep the mapping version it
-  started with: the macros the version changed, the macros it did not change, and the
-  qualifier and code tables. The merged scenario alone does not give that (its delta is emptied
-  and untouched macros fall through to the live base), so the merge can freeze the version:
-  `scenario_merge('mapping_v3', snapshot := 'mapping_v3_pinned')` creates, after applying the
-  changes and in the same transaction, a frozen **materialized** scenario of that name: a copy
-  of every base table and every base macro as of the merge. A run records the snapshot's name
-  and calls the mapping through it: `ATTACH 'mapping_v3_pinned' AS m (TYPE scenario,
-  READ_ONLY)`, then `m.map_partner(...)`. The binding rule makes the snapshot's macros read the
-  snapshot's tables and call the snapshot's helper macros, so nothing a later merge does
-  reaches the run, across restarts, until the snapshot is dropped.
-  - Why a merge option and not a separate call: one statement, one transaction, so the
-    snapshot is exactly the state the merge produced (no window for another writer), and an
-    invalid or existing snapshot name refuses the merge before anything is written. It reuses
-    materialized mode, so freeze, diff, drop and introspection already work on it.
-  - Cost: materialized mode copies every base table of the host, not only the mapping's code
-    tables. Keep mapping tables in a database of their own if the host also holds large data.
-  - Alternatives considered: keeping superseded definitions under versioned names in the base
-    (`map_partner__v2`) pins neither tables nor helper macros, pollutes the namespace and
-    forces callers to rewrite calls; a version table duplicates what a frozen scenario is.
-  - The merged scenario itself still keeps its macro rows, as the record of what it changed
+- **Run pinning (decided: a version pins everything, scoped to a schema).** A run must keep
+  the mapping version it started with: the macros the version changed, the helper macros it did
+  not change, and the qualifier and code tables. Mappings live in a schema of their own
+  (`mapping`), so the merge can freeze that schema:
+  `scenario_merge('mapping_v3', snapshot := 'mapping_v3_pinned', snapshot_schema := 'mapping')`
+  applies the changes and then, in the same transaction, creates a frozen **materialized**
+  scenario of that name holding a copy of the tables and macros of `mapping` as of the merge,
+  and nothing else. Runs record the snapshot's name, `ATTACH 'mapping_v3_pinned' AS m (TYPE
+  scenario, READ_ONLY)` and call `m.mapping.map_partner(...)`, or `USE m.mapping` and call
+  `map_partner(...)` unqualified.
+  - `snapshot_schema` defaults to the schemas the scenario changed (tables it wrote, macros it
+    changed). A scenario that changed nothing needs it spelled out. Naming the scope after
+    the schema, not a table list, matches how mappings are organised and needs no new concept.
+  - **Inside the snapshot.** Unqualified names in a macro body resolve in the macro's schema of
+    the snapshot, schema-qualified names (`mapping.uom`) in that schema of the snapshot. A
+    materialized scenario is *closed*: a table or user macro it does not hold (`big_facts` in
+    `main`, a helper macro in `main`) is bound to the snapshot as well and fails there ("does
+    not exist"), instead of silently reading the live database. File names (replacement
+    scans) and built-in functions are left alone. Tables outside the schema are not reachable
+    through the snapshot at all (`m.big_facts` does not exist).
+  - DuckDB binds a base macro's body at the call site, so in the base a macro in `mapping`
+    must schema-qualify its tables (`FROM mapping.uom`); the snapshot rebinds that name to its
+    copy.
+  - Why a merge option: one statement, one transaction, so the snapshot is exactly the state
+    the merge produced, and an invalid snapshot name or schema refuses the merge before
+    anything is written. It reuses materialized mode (freeze, diff, drop, introspection work).
+  - Alternatives considered: versioned names in the base (`map_partner__v2`) pin neither
+    tables nor helpers and pollute the namespace; copying the whole database per version was
+    rejected in review.
+  - The merged scenario itself keeps its macro rows as the record of what it changed
     (`scenario_diff_macros('<merged>')`); calling through it pins only those definitions.
 - Rollback: diff the frozen snapshot against the base (`scenario_diff_macros('main', '<snapshot>')`,
   `scenario_diff('main', '<snapshot>', '<table>')`), then replay its definition in a new

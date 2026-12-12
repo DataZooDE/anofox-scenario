@@ -566,8 +566,11 @@ Design and rationale: [docs/design/scenario-macros.md](../design/scenario-macros
   differs from origin and from the scenario's definition) and apply them with the host
   catalog's `CreateFunction` / `DropEntry` in the merge's transaction. A merged scenario keeps its
   rows as the record of what it changed. `snapshot := name` then runs
-  `ScenarioLifecycle::CreateFrozenSnapshot` (materialized create + freeze) in the same
-  transaction: the pinned version runs attach.
+  `ScenarioLifecycle::CreateFrozenSnapshot` (materialized create + freeze, restricted to
+  `snapshot_schema` or the schemas the scenario changed) in the same transaction: the pinned
+  version runs attach. Inside a materialized scenario `BindMacroToScenario` also binds names
+  the scenario does not hold (except file-like names and built-ins), so a closed snapshot never
+  falls back to the live database; schema-qualified names bind to the scenario's schema.
 
 ---
 
@@ -760,7 +763,7 @@ cancel out are not listed.
 
 **Empty merges.** Before anything is written the merge checks whether its plan is empty - the
 same plan the preview lists: no delta rows in a keyed delta, and a zero net for every value of a
-keyless one (`ScenarioHasMergePlan`). An empty plan returns `0, 0, 0` and leaves the scenario
+keyless one (`ScenarioHasMergePlan`). An empty plan returns `0, 0, 0, 0` and leaves the scenario
 open: no registry update (not frozen, `merged_at` NULL), deltas and pre-images untouched, and on
 DuckLake no lake transaction is committed. A DuckLake merge still looks for its tag first, so a
 scenario whose apply committed before a failed bookkeeping and whose delta was later emptied is
