@@ -68,10 +68,10 @@ SELECT * FROM p ORDER BY id;
 4	four	40
 
 # 'theirs': the base edit wins, the scenario's change of that row is dropped
-query III
+query IIII
 SELECT * FROM scenario_merge('s_abort', on_conflict := 'theirs');
 ----
-0	0	1
+0	0	1	0
 
 query ITI
 SELECT * FROM p ORDER BY id;
@@ -113,10 +113,10 @@ UPDATE so.p SET price = 12 WHERE id = 1;
 statement ok
 UPDATE p SET name = 'base edit' WHERE id = 1;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('s_ours', on_conflict := 'ours');
 ----
-1	1	1
+1	1	1	0
 
 # the whole scenario row replaces the base row (as for materialized drift)
 query ITI
@@ -189,10 +189,10 @@ q	1	update	true
 q	2	delete	true
 
 # 'theirs' keeps the edited base row 2 and does not resurrect row 1
-query III
+query IIII
 SELECT * FROM scenario_merge('s_q', on_conflict := 'theirs');
 ----
-0	0	2
+0	0	2	0
 
 query II
 SELECT * FROM q ORDER BY id;
@@ -435,10 +435,10 @@ SELECT count(*) FROM duckdb_tables() WHERE schema_name = '__anofox_scenario' AND
 ----
 0
 
-query III
+query IIII
 SELECT * FROM scenario_merge('s_legacy');
 ----
-1	1	0
+1	1	0	0
 
 query ITI
 SELECT * FROM l;

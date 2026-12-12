@@ -308,10 +308,10 @@ CALL scenario_unfreeze('v1');
 
 # --- merge: macros and rows in one call -------------------------------------------------
 
-query III
+query IIII
 SELECT * FROM scenario_merge('v1');
 ----
-4	2	0
+1	2	0	3
 
 query T
 SELECT map_role(' re ');
@@ -363,10 +363,10 @@ ATTACH 'v2' AS v2 (TYPE scenario);
 statement ok
 CREATE OR REPLACE MACRO v2.map_role(r) AS (SELECT lower(tgt) FROM q WHERE src = norm(r));
 
-query III
+query IIII
 SELECT * FROM scenario_merge('v2');
 ----
-1	0	0
+0	0	0	1
 
 query T
 SELECT map_role('AG');
@@ -421,10 +421,10 @@ SELECT norm(' Ab ');
 ----
 Ab
 
-query III
+query IIII
 SELECT * FROM scenario_merge('c1', on_conflict := 'theirs');
 ----
-0	0	1
+0	0	1	0
 
 query T
 SELECT norm(' Ab ');
@@ -443,10 +443,10 @@ CREATE OR REPLACE MACRO c2.norm(x) AS lower(trim(x));
 statement ok
 CREATE OR REPLACE MACRO norm(x) AS upper(x);
 
-query III
+query IIII
 SELECT * FROM scenario_merge('c2', on_conflict := 'ours');
 ----
-1	0	1
+0	0	1	1
 
 query T
 SELECT norm(' Ab ');
@@ -625,10 +625,10 @@ UPDATE v3.q SET tgt = 'SP3' WHERE src = 'AG';
 statement ok
 CREATE OR REPLACE MACRO v3.map_role(r) AS (SELECT tgt FROM q WHERE src = norm(r));
 
-query III
+query IIII
 SELECT * FROM scenario_merge('v3', snapshot := 'mapping_v3');
 ----
-2	1	0
+1	1	0	1
 
 query TT
 SELECT mode, frozen FROM scenario_list() WHERE name = 'mapping_v3';
@@ -651,10 +651,10 @@ UPDATE v4.q SET tgt = 'SP4' WHERE src = 'AG';
 statement ok
 CREATE OR REPLACE MACRO v4.map_role(r) AS (SELECT lower(tgt) FROM q WHERE src = norm(r));
 
-query III
+query IIII
 SELECT * FROM scenario_merge('v4');
 ----
-2	1	0
+1	1	0	1
 
 statement ok
 CREATE OR REPLACE MACRO norm(x) AS 'changed after v4';
@@ -712,3 +712,144 @@ statement error
 SELECT * FROM scenario_merge('v5', snapshot := 'bad name');
 ----
 <REGEX>:.*Invalid scenario name.*
+
+# --- snapshot scope: the version's schema only ------------------------------------------
+# (decided: mappings live in a schema of their own; a pinned version copies that schema's
+# tables and macros, not the whole database)
+
+statement ok
+CREATE SCHEMA mapping;
+
+statement ok
+CREATE TABLE mapping.uom (src VARCHAR PRIMARY KEY, iso VARCHAR);
+
+statement ok
+INSERT INTO mapping.uom VALUES ('ST', 'PCE');
+
+statement ok
+CREATE TABLE big_facts (id INTEGER);
+
+statement ok
+INSERT INTO big_facts VALUES (1), (2);
+
+statement ok
+CREATE MACRO main_helper() AS 'main';
+
+statement ok
+CREATE MACRO mapping.map_uom(u) AS (SELECT iso FROM uom WHERE src = upper(u));
+
+statement ok
+CREATE MACRO mapping.fact_count() AS (SELECT count(*) FROM big_facts);
+
+statement ok
+CREATE MACRO mapping.uses_helper() AS main_helper();
+
+statement ok
+CALL scenario_create('uom_v1');
+
+statement ok
+ATTACH 'uom_v1' AS u1 (TYPE scenario);
+
+statement ok
+INSERT INTO u1.mapping.uom VALUES ('KG', 'KGM');
+
+query IIII
+SELECT * FROM scenario_merge('uom_v1', snapshot := 'uom_v1_pinned', snapshot_schema := 'mapping');
+----
+1	1	0	0
+
+# only the mapping schema was copied: its table and its macros
+query T
+SELECT regexp_replace(t.table_name, '^s[0-9]+_mat_', '') FROM duckdb_tables() t, scenario_list() l
+WHERE l.name = 'uom_v1_pinned' AND t.schema_name = '__anofox_scenario'
+  AND starts_with(t.table_name, 's' || l.scenario_id || '_mat_');
+----
+mapping.uom
+
+statement ok
+ATTACH 'uom_v1_pinned' AS up (TYPE scenario, READ_ONLY);
+
+query TT
+SELECT schema_name, function_name FROM duckdb_functions()
+WHERE database_name = 'up' AND function_type IN ('macro', 'table_macro') ORDER BY ALL;
+----
+mapping	fact_count
+mapping	map_uom
+mapping	uses_helper
+
+query T
+SELECT up.mapping.map_uom('kg');
+----
+KGM
+
+# the base moves on; the pinned version does not
+statement ok
+UPDATE mapping.uom SET iso = 'KGX' WHERE src = 'KG';
+
+statement ok
+CREATE OR REPLACE MACRO mapping.map_uom(u) AS (SELECT lower(iso) FROM uom WHERE src = upper(u));
+
+query TT
+SELECT mapping.map_uom('kg'), up.mapping.map_uom('kg');
+----
+kgx	KGM
+
+# tables and macros outside the schema are not in the snapshot: not reachable through it,
+# also not unqualified from inside its macros (they would read the live database)
+statement error
+SELECT * FROM up.big_facts;
+----
+<REGEX>:.*big_facts.*does not exist.*
+
+statement error
+SELECT up.mapping.fact_count();
+----
+<REGEX>:.*big_facts.*does not exist.*
+
+statement error
+SELECT up.mapping.uses_helper();
+----
+<REGEX>:.*main_helper.*does not exist.*
+
+statement error
+SELECT up.main_helper();
+----
+<REGEX>:.*main_helper.*does not exist.*
+
+# the option is checked before anything is written
+statement ok
+CALL scenario_create('uom_v2');
+
+statement ok
+ATTACH 'uom_v2' AS u2 (TYPE scenario);
+
+statement ok
+INSERT INTO u2.mapping.uom VALUES ('M', 'MTR');
+
+statement error
+SELECT * FROM scenario_merge('uom_v2', snapshot := 'uom_v2_pinned', snapshot_schema := 'no_such_schema');
+----
+<REGEX>:.*no_such_schema.*
+
+statement error
+SELECT * FROM scenario_merge('uom_v2', snapshot_schema := 'mapping');
+----
+<REGEX>:.*snapshot_schema.*snapshot.*
+
+query T
+SELECT name FROM scenario_list() WHERE name = 'uom_v2' AND merged_at IS NULL;
+----
+uom_v2
+
+# without snapshot_schema, the snapshot holds the schemas the scenario changed
+query IIII
+SELECT * FROM scenario_merge('uom_v2', snapshot := 'uom_v2_pinned');
+----
+1	1	0	0
+
+query T
+SELECT regexp_replace(t.table_name, '^s[0-9]+_mat_', '') FROM duckdb_tables() t, scenario_list() l
+WHERE l.name = 'uom_v2_pinned' AND t.schema_name = '__anofox_scenario'
+  AND starts_with(t.table_name, 's' || l.scenario_id || '_mat_');
+----
+mapping.uom
