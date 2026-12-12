@@ -745,6 +745,9 @@ statement ok
 CREATE MACRO mapping.uses_helper() AS main_helper();
 
 statement ok
+CREATE MACRO mapping.no_helper() AS 'mapping only';
+
+statement ok
 CALL scenario_create('uom_v1');
 
 statement ok
@@ -775,6 +778,7 @@ WHERE database_name = 'up' AND function_type IN ('macro', 'table_macro') ORDER B
 ----
 mapping	fact_count
 mapping	map_uom
+mapping	no_helper
 mapping	uses_helper
 
 query T
@@ -808,10 +812,21 @@ SELECT up.mapping.fact_count();
 ----
 <REGEX>:.*big_facts.*does not exist.*
 
+# the three-part call itself resolves in the snapshot: a sibling macro without the helper
+# works, so the failure below is the helper outside the schema, not the call
+query T
+SELECT up.mapping.no_helper();
+----
+mapping only
+
+# The helper is bound to the snapshot (up.mapping.main_helper) and is not there. DuckDB then
+# retries the call as the method call main_helper(up.mapping), because a main_helper exists
+# on the search path; the message depends on the version: 2.0 rejects the arguments, 1.5.6
+# fails to resolve the column reference "up.mapping" (bind_function_expression.cpp, dot call)
 statement error
 SELECT up.mapping.uses_helper();
 ----
-<REGEX>:.*main_helper.*(does not exist|does not support the supplied arguments).*
+<REGEX>:.*(main_helper.*does not exist|main_helper.*does not support the supplied arguments|Referenced table "up" not found).*
 
 statement error
 SELECT up.main_helper();
