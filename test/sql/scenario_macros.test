@@ -736,7 +736,7 @@ statement ok
 CREATE MACRO main_helper() AS 'main';
 
 statement ok
-CREATE MACRO mapping.map_uom(u) AS (SELECT iso FROM uom WHERE src = upper(u));
+CREATE MACRO mapping.map_uom(u) AS (SELECT iso FROM mapping.uom WHERE src = upper(u));
 
 statement ok
 CREATE MACRO mapping.fact_count() AS (SELECT count(*) FROM big_facts);
@@ -787,7 +787,7 @@ statement ok
 UPDATE mapping.uom SET iso = 'KGX' WHERE src = 'KG';
 
 statement ok
-CREATE OR REPLACE MACRO mapping.map_uom(u) AS (SELECT lower(iso) FROM uom WHERE src = upper(u));
+CREATE OR REPLACE MACRO mapping.map_uom(u) AS (SELECT lower(iso) FROM mapping.uom WHERE src = upper(u));
 
 query TT
 SELECT mapping.map_uom('kg'), up.mapping.map_uom('kg');
@@ -795,7 +795,9 @@ SELECT mapping.map_uom('kg'), up.mapping.map_uom('kg');
 kgx	KGM
 
 # tables and macros outside the schema are not in the snapshot: not reachable through it,
-# also not unqualified from inside its macros (they would read the live database)
+# also not unqualified from inside its macros (they would read the live database). A missing
+# macro may surface as DuckDB's "does not support the supplied arguments": the binder then
+# retries up.mapping.f() as the method call f(up.mapping)
 statement error
 SELECT * FROM up.big_facts;
 ----
@@ -809,12 +811,12 @@ SELECT up.mapping.fact_count();
 statement error
 SELECT up.mapping.uses_helper();
 ----
-<REGEX>:.*main_helper.*does not exist.*
+<REGEX>:.*main_helper.*(does not exist|does not support the supplied arguments).*
 
 statement error
 SELECT up.main_helper();
 ----
-<REGEX>:.*main_helper.*does not exist.*
+<REGEX>:.*main_helper.*(does not exist|does not support the supplied arguments).*
 
 # the option is checked before anything is written
 statement ok

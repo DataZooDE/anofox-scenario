@@ -116,8 +116,10 @@ public:
 	//! Copy every overlay row of one scenario to another (branching)
 	static void CopyAll(ClientContext &context, Catalog &host_catalog, int64_t from_scenario_id,
 	                    int64_t to_scenario_id);
-	//! Copy every base macro into the overlay unchanged (materialized create)
-	static void SnapshotBase(ClientContext &context, Catalog &host_catalog, int64_t scenario_id);
+	//! Copy every base macro (of the given schemas; empty = all) into the
+	//! overlay unchanged (materialized create)
+	static void SnapshotBase(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,
+	                         const vector<string> &schemas = {});
 	//! Delete every overlay row of a scenario (scenario_drop)
 	static void DeleteAll(ClientContext &context, Catalog &host_catalog, int64_t scenario_id);
 

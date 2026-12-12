@@ -62,7 +62,7 @@ SELECT parameters FROM duckdb_functions() WHERE function_name = 'scenario_refres
 query II
 SELECT parameters[1:1], list_sort(parameters[2:]) FROM duckdb_functions() WHERE function_name = 'scenario_merge';
 ----
-[scenario]	[on_conflict, snapshot]
+[scenario]	[on_conflict, snapshot, snapshot_schema]
 
 # ============================================================================
 # Distinct overloads carry distinct descriptions

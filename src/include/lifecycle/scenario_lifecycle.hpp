@@ -26,7 +26,9 @@ public:
 	//! scenario_freeze(name), in the caller's transaction: a frozen copy of
 	//! every base table and every base macro as of now (scenario_merge's
 	//! snapshot := pins a mapping version this way)
-	static void CreateFrozenSnapshot(ClientContext &context, const string &name, const string &description);
+	//! schemas: the base schemas whose tables and macros are copied
+	static void CreateFrozenSnapshot(ClientContext &context, const string &name, const string &description,
+	                                 const vector<string> &schemas);
 };
 
 //! CALL scenario_migrate(): legacy v0.1 layout -> registry v2 (one-way)

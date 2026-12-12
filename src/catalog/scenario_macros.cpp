@@ -433,8 +433,18 @@ void ScenarioMacros::CopyAll(ClientContext &context, Catalog &host_catalog, int6
 	Invalidate(context, host_catalog, to_scenario_id);
 }
 
-void ScenarioMacros::SnapshotBase(ClientContext &context, Catalog &host_catalog, int64_t scenario_id) {
+void ScenarioMacros::SnapshotBase(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,
+                                  const vector<string> &schemas) {
 	for (auto &macro : ListBaseMacros(context, host_catalog)) {
+		if (!schemas.empty()) {
+			bool in_scope = false;
+			for (auto &schema : schemas) {
+				in_scope = in_scope || StringUtil::CIEquals(schema, macro.first.schema_name);
+			}
+			if (!in_scope) {
+				continue;
+			}
+		}
 		ScenarioMacroRow row;
 		row.schema_name = macro.first.schema_name;
 		row.macro_name = macro.first.macro_name;

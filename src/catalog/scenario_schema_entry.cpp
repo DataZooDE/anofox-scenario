@@ -458,28 +458,68 @@ void ScenarioSchemaEntry::BindMacroToScenario(ClientContext &context, CreateMacr
 			names.Expr(parameter.second);
 		}
 	}
-	auto catalog_name = dc::Str(GetScenarioCatalog().GetName());
+	auto &scenario_catalog = GetScenarioCatalog();
+	auto catalog_name = dc::Str(scenario_catalog.GetName());
 	auto schema_name = dc::Str(name);
 	auto catalog_transaction = catalog.GetCatalogTransaction(context);
+	// A materialized scenario (a pinned snapshot) is closed: a name in the
+	// body that it does not hold must not fall back to the caller's - live -
+	// database either, so it is bound to the scenario too and fails there.
+	// Names that look like files (replacement scans) are left alone
+	bool closed = scenario_catalog.mat_base_scenario_id >= 0;
+	auto looks_like_file = [](const string &table_name) {
+		return table_name.find_first_of("./\\:") != string::npos;
+	};
+	// the schema a reference names: its own (schema.name, when the scenario
+	// mirrors that schema) or, unqualified, the macro's. Not a scenario schema
+	// (another catalog's name, say): left alone
+	auto target_schema = [&](const string &named_schema) -> optional_ptr<ScenarioSchemaEntry> {
+		if (named_schema.empty()) {
+			return this;
+		}
+		EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, dc::EntryName(named_schema));
+		auto schema = scenario_catalog.LookupSchema(catalog_transaction, schema_lookup, OnEntryNotFound::RETURN_NULL);
+		if (!schema) {
+			return nullptr;
+		}
+		return &schema->Cast<ScenarioSchemaEntry>();
+	};
 	for (auto &table_ref : names.tables) {
 		auto target = scenario_compat::RefTarget(table_ref.get());
-		if (!target[0].empty() || !target[1].empty() || names.cte_names.count(target[2])) {
+		if (!target[0].empty() || (target[1].empty() && names.cte_names.count(target[2]))) {
+			continue;
+		}
+		auto schema = target_schema(target[1]);
+		if (!schema) {
 			continue;
 		}
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, dc::EntryName(target[2]));
-		if (LookupEntry(catalog_transaction, lookup)) {
-			scenario_compat::SetRefQualifier(table_ref.get(), catalog_name, schema_name);
+		if ((closed && !looks_like_file(target[2])) || schema->LookupEntry(catalog_transaction, lookup)) {
+			scenario_compat::SetRefQualifier(table_ref.get(), catalog_name, dc::Str(schema->name));
 		}
 	}
 	for (auto &call_ref : names.calls) {
 		auto &call = call_ref.get();
 		auto target = scenario_compat::RefTarget(call);
-		if (!target[0].empty() || !target[1].empty()) {
+		if (!target[0].empty()) {
 			continue;
 		}
+		auto schema = target_schema(target[1]);
+		if (!schema) {
+			continue;
+		}
+		auto resolved_schema = dc::Str(schema->name);
 		auto kind = names.table_calls.count(&call) ? "table" : "scalar";
-		if (ResolveMacro(context, target[2], kind, nullptr)) {
-			scenario_compat::SetRefQualifier(call, catalog_name, schema_name);
+		bool resolved = schema->ResolveMacro(context, target[2], kind, nullptr);
+		if (!resolved && closed) {
+			// a user macro of the live database (built-ins are not in it)
+			auto &host = scenario_catalog.GetHostCatalog(context);
+			resolved = ScenarioMacros::GetBaseMacro(context, host, resolved_schema, target[2], kind) ||
+			           (target[1].empty() &&
+			            ScenarioMacros::GetBaseMacro(context, host, DEFAULT_SCHEMA, target[2], kind));
+		}
+		if (resolved) {
+			scenario_compat::SetRefQualifier(call, catalog_name, resolved_schema);
 		}
 	}
 }
