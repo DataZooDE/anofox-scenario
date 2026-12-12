@@ -29,3 +29,4 @@ plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/SKILL.md	CALL scen
 plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/recipes.md	INSTALL ducklake;	count_star()\n2
 plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/recipes.md	SELECT coalesce(a.cost_center, l.cost_center) AS cost_center,	CC-300|NULL|9000.00
 plugins/anofox-scenario/skills/anofox-scenario-reference/behaviour.md	CREATE TABLE prices (id INTEGER PRIMARY KEY, price INTEGER);	1|11|EUR\n2|20|USD
+plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/SKILL.md	CREATE SCHEMA mapping;	SOLD\nSP

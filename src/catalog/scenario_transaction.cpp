@@ -44,6 +44,38 @@ CatalogEntry &ScenarioTransaction::ReplaceEntry(const string &name, CatalogEntry
 	return *existing->second;
 }
 
+optional_ptr<CatalogEntry> ScenarioTransaction::FindMacroEntry(const string &key, idx_t generation,
+                                                              idx_t host_version) {
+	lock_guard<mutex> guard(table_entries_lock);
+	if (generation != macro_entries_generation || host_version != macro_entries_host_version) {
+		for (auto &entry : macro_entries) {
+			retired_entries.push_back(std::move(entry.second));
+		}
+		macro_entries.clear();
+		macro_entries_generation = generation;
+		macro_entries_host_version = host_version;
+		return nullptr;
+	}
+	auto entry = macro_entries.find(key);
+	if (entry == macro_entries.end()) {
+		return nullptr;
+	}
+	return entry->second.get();
+}
+
+CatalogEntry &ScenarioTransaction::PublishMacroEntry(const string &key, unique_ptr<CatalogEntry> entry,
+                                                     idx_t generation, idx_t host_version) {
+	lock_guard<mutex> guard(table_entries_lock);
+	if (generation != macro_entries_generation || host_version != macro_entries_host_version) {
+		// built for another generation than the cache holds: keep it alive
+		// for this transaction, but do not cache it
+		retired_entries.push_back(std::move(entry));
+		return *retired_entries.back();
+	}
+	auto inserted = macro_entries.emplace(key, std::move(entry));
+	return *inserted.first->second;
+}
+
 ScenarioTransactionManager::ScenarioTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
 }
 

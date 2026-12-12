@@ -1,0 +1,872 @@
+# name: test/sql/scenario_macros.test
+# description: Macros branch like rows: CREATE [OR REPLACE] / DROP MACRO in a scenario overlay the base's macros,
+#              resolve and bind inside the scenario, show in scenario_diff_macros and the merge preview, merge
+#              together with rows, and stay callable from a merged (frozen) scenario as a pinned version
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+# --- base: a qualifier table, orders, and a mapping made of macros ---------------
+
+statement ok
+CREATE TABLE q (src VARCHAR PRIMARY KEY, tgt VARCHAR);
+
+statement ok
+INSERT INTO q VALUES ('AG', 'SP'), ('WE', 'SH');
+
+statement ok
+CREATE TABLE orders (id INTEGER PRIMARY KEY, role VARCHAR);
+
+statement ok
+INSERT INTO orders VALUES (1, 'AG'), (2, 'WE'), (3, ' re ');
+
+statement ok
+CREATE MACRO norm(x) AS upper(trim(x));
+
+statement ok
+CREATE MACRO map_role(r) AS (SELECT tgt FROM q WHERE src = r);
+
+statement ok
+CREATE MACRO legacy_code(x) AS 'L-' || x;
+
+statement ok
+CREATE MACRO mapped_orders() AS TABLE SELECT id, map_role(role) AS partner_role FROM orders;
+
+statement ok
+CALL scenario_create('v1', 'mapping v1: normalise roles, add RE');
+
+statement ok
+ATTACH 'v1' AS v1 (TYPE scenario);
+
+# --- draft: rows and macros change in the branch only ---------------------------
+
+statement ok
+INSERT INTO v1.q VALUES ('RE', 'BP');
+
+statement ok
+CREATE OR REPLACE MACRO v1.map_role(r) AS (SELECT tgt FROM q WHERE src = norm(r));
+
+statement ok
+CREATE MACRO v1.role_label(r) AS 'role:' || map_role(r);
+
+statement ok
+DROP MACRO v1.legacy_code;
+
+# the base is untouched
+query T
+SELECT map_role(' re ');
+----
+NULL
+
+query T
+SELECT legacy_code('x');
+----
+L-x
+
+statement error
+SELECT role_label('AG');
+----
+<REGEX>:.*role_label.*does not exist.*
+
+# --- resolution: the scenario's macro shadows the base's, others fall through -----
+
+query T
+SELECT v1.map_role(' re ');
+----
+BP
+
+query T
+SELECT v1.role_label(' ag ');
+----
+role:SP
+
+# a base macro called through the scenario resolves there
+query T
+SELECT v1.norm(' x ');
+----
+X
+
+# a macro the scenario dropped is gone there, still present in the base
+statement error
+SELECT v1.legacy_code('x');
+----
+<REGEX>:.*legacy_code.*does not exist.*
+
+statement error
+CREATE MACRO v1.map_role(r) AS r;
+----
+<REGEX>:.*already exists.*
+
+statement ok
+CREATE MACRO IF NOT EXISTS v1.map_role(r) AS r;
+
+query T
+SELECT v1.map_role(' re ');
+----
+BP
+
+statement error
+DROP MACRO v1.no_such_macro;
+----
+<REGEX>:.*no_such_macro.*does not exist.*
+
+statement ok
+DROP MACRO IF EXISTS v1.no_such_macro;
+
+# --- binding: the dry run uses the scenario's rows and macros together ------------
+
+# the base table macro, called through the scenario, reads the scenario's orders
+# and qualifier rows and calls the scenario's map_role
+query IT
+SELECT * FROM v1.mapped_orders() ORDER BY id;
+----
+1	SP
+2	SH
+3	BP
+
+query IT
+SELECT * FROM mapped_orders() ORDER BY id;
+----
+1	SP
+2	SH
+3	NULL
+
+# rows the scenario changes are seen by its macros at once
+statement ok
+UPDATE v1.q SET tgt = 'SOLD' WHERE src = 'AG';
+
+query T
+SELECT v1.map_role('AG');
+----
+SOLD
+
+statement ok
+UPDATE v1.q SET tgt = 'SP' WHERE src = 'AG';
+
+# USE <scenario>: unqualified calls resolve through the scenario
+statement ok
+USE v1;
+
+query T
+SELECT map_role(' re ');
+----
+BP
+
+query IT
+SELECT * FROM mapped_orders() ORDER BY id;
+----
+1	SP
+2	SH
+3	BP
+
+statement ok
+USE memory;
+
+# introspection lists the scenario's resolved macros
+query TT
+SELECT function_name, function_type FROM duckdb_functions()
+WHERE database_name = 'v1' AND function_type IN ('macro', 'table_macro') ORDER BY 1;
+----
+map_role	macro
+mapped_orders	table_macro
+norm	macro
+role_label	macro
+
+# --- table DDL stays rejected ------------------------------------------------------
+
+statement error
+CREATE TABLE v1.scratch (i INTEGER);
+----
+<REGEX>:.*DDL operations are not permitted in scenarios.*
+
+statement error
+CREATE VIEW v1.v AS SELECT 1;
+----
+<REGEX>:.*DDL operations are not permitted in scenarios.*
+
+statement error
+DROP TABLE v1.q;
+----
+<REGEX>:.*DDL operations are not permitted in scenarios.*
+
+statement error
+ALTER TABLE v1.q ADD COLUMN c INTEGER;
+----
+<REGEX>:.*DDL operations are not permitted in scenarios.*
+
+# --- diff ----------------------------------------------------------------------------
+
+query TTTTTT rowsort
+SELECT schema_name, macro_name, macro_type, change_type, old_definition IS NULL, new_definition IS NULL
+FROM scenario_diff_macros('v1');
+----
+main	legacy_code	macro	removed	false	true
+main	map_role	macro	modified	false	false
+main	role_label	macro	added	true	false
+
+query TT
+SELECT contains(old_definition, 'norm'), contains(new_definition, 'norm')
+FROM scenario_diff_macros('v1') WHERE macro_name = 'map_role';
+----
+false	true
+
+# any two sides: old = side a, new = side b
+query TT rowsort
+SELECT macro_name, change_type FROM scenario_diff_macros('main', 'v1');
+----
+legacy_code	removed
+map_role	modified
+role_label	added
+
+query TT rowsort
+SELECT macro_name, change_type FROM scenario_diff_macros('v1', 'main');
+----
+legacy_code	added
+map_role	modified
+role_label	removed
+
+# --- merge preview: rows and macros, no conflicts yet ---------------------------------
+
+query TTTT rowsort
+SELECT * FROM scenario_merge_preview('v1');
+----
+NULL	legacy_code	drop macro	false
+NULL	map_role	replace macro	false
+NULL	role_label	create macro	false
+q	AG	update	false
+q	RE	insert	false
+
+# --- transactions: macro DDL rolls back and shares a transaction with DML -------------
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE MACRO v1.scratch_macro() AS 42;
+
+query I
+SELECT v1.scratch_macro();
+----
+42
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT v1.scratch_macro();
+----
+<REGEX>:.*scratch_macro.*does not exist.*
+
+statement ok
+CREATE TABLE run_log (note VARCHAR);
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE MACRO v1.role_label(r) AS 'role=' || map_role(r);
+
+statement ok
+INSERT INTO run_log VALUES ('label format changed');
+
+statement ok
+INSERT INTO v1.q VALUES ('ZZ', 'ZZ');
+
+statement ok
+DELETE FROM v1.q WHERE src = 'ZZ';
+
+statement ok
+COMMIT;
+
+query T
+SELECT v1.role_label('AG');
+----
+role=SP
+
+# --- frozen scenarios reject macro DDL, their macros stay callable -------------------
+
+statement ok
+CALL scenario_freeze('v1');
+
+statement error
+CREATE OR REPLACE MACRO v1.role_label(r) AS r;
+----
+<REGEX>:.*frozen.*
+
+statement error
+DROP MACRO v1.role_label;
+----
+<REGEX>:.*frozen.*
+
+query T
+SELECT v1.role_label('AG');
+----
+role=SP
+
+statement ok
+CALL scenario_unfreeze('v1');
+
+# --- merge: macros and rows in one call -------------------------------------------------
+
+query IIII
+SELECT * FROM scenario_merge('v1');
+----
+1	2	0	3
+
+query T
+SELECT map_role(' re ');
+----
+BP
+
+query T
+SELECT role_label('WE');
+----
+role=SH
+
+statement error
+SELECT legacy_code('x');
+----
+<REGEX>:.*legacy_code.*does not exist.*
+
+query IT
+SELECT * FROM mapped_orders() ORDER BY id;
+----
+1	SP
+2	SH
+3	BP
+
+# the merged scenario keeps its definitions (audit) and has nothing left to merge
+query TT rowsort
+SELECT macro_name, change_type FROM scenario_diff_macros('v1');
+----
+legacy_code	removed
+map_role	modified
+role_label	added
+
+query I
+SELECT count(*) FROM scenario_merge_preview('v1');
+----
+0
+
+query TT
+SELECT macro_name, change_type FROM scenario_diff_macros('main', 'v1');
+----
+
+# --- version pinning: a merged scenario keeps serving its definitions -------------------
+
+statement ok
+CALL scenario_create('v2', 'mapping v2: lower-case targets');
+
+statement ok
+ATTACH 'v2' AS v2 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO v2.map_role(r) AS (SELECT lower(tgt) FROM q WHERE src = norm(r));
+
+query IIII
+SELECT * FROM scenario_merge('v2');
+----
+0	0	0	1
+
+query T
+SELECT map_role('AG');
+----
+sp
+
+# a run pinned to v1 still calls v1's definition
+query T
+SELECT v1.map_role('AG');
+----
+SP
+
+query TTTT
+SELECT macro_name, change_type, contains(old_definition, 'lower'), contains(new_definition, 'lower')
+FROM scenario_diff_macros('v1', 'main');
+----
+map_role	modified	false	true
+
+# a merged version cannot be changed any more
+statement error
+CREATE OR REPLACE MACRO v1.map_role(r) AS r;
+----
+<REGEX>:.*frozen.*
+
+# --- conflicts: the base changed the macro since the scenario touched it ---------------
+
+statement ok
+CALL scenario_create('c1');
+
+statement ok
+ATTACH 'c1' AS c1 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO c1.norm(x) AS lower(trim(x));
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS trim(x);
+
+query TTTT
+SELECT * FROM scenario_merge_preview('c1');
+----
+NULL	norm	replace macro	true
+
+statement error
+SELECT * FROM scenario_merge('c1');
+----
+<REGEX>:.*conflict.*norm.*
+
+# abort left everything as it was
+query T
+SELECT norm(' Ab ');
+----
+Ab
+
+query IIII
+SELECT * FROM scenario_merge('c1', on_conflict := 'theirs');
+----
+0	0	1	0
+
+query T
+SELECT norm(' Ab ');
+----
+Ab
+
+statement ok
+CALL scenario_create('c2');
+
+statement ok
+ATTACH 'c2' AS c2 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO c2.norm(x) AS lower(trim(x));
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS upper(x);
+
+query IIII
+SELECT * FROM scenario_merge('c2', on_conflict := 'ours');
+----
+0	0	1	1
+
+query T
+SELECT norm(' Ab ');
+----
+ab
+
+# a base that already holds the scenario's definition is not a conflict
+statement ok
+CALL scenario_create('c3');
+
+statement ok
+ATTACH 'c3' AS c3 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO c3.norm(x) AS trim(x);
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS trim(x);
+
+query TTTT
+SELECT * FROM scenario_merge_preview('c3');
+----
+NULL	norm	replace macro	false
+
+# a base that dropped the macro the scenario changes conflicts too
+statement ok
+CREATE MACRO helper() AS 1;
+
+statement ok
+CALL scenario_create('c4');
+
+statement ok
+ATTACH 'c4' AS c4 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO c4.helper() AS 2;
+
+statement ok
+DROP MACRO helper;
+
+query TTTT
+SELECT * FROM scenario_merge_preview('c4');
+----
+NULL	helper	replace macro	true
+
+# --- materialized scenarios keep the macros as of their creation -----------------------
+
+statement ok
+CALL scenario_create('snap', mode := 'materialized');
+
+statement ok
+ATTACH 'snap' AS snap (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS 'changed later';
+
+query T
+SELECT snap.norm(' Ab ');
+----
+Ab
+
+query I
+SELECT count(*) FROM scenario_diff_macros('snap');
+----
+0
+
+query TT
+SELECT macro_name, change_type FROM scenario_diff_macros('snap', 'main') WHERE macro_name = 'norm';
+----
+norm	modified
+
+# --- branches inherit their parent's macros --------------------------------------------
+
+statement ok
+CALL scenario_create('parent');
+
+statement ok
+ATTACH 'parent' AS parent (TYPE scenario);
+
+statement ok
+CREATE MACRO parent.only_in_parent() AS 'p';
+
+statement ok
+CALL scenario_create('child', from_scenario := 'parent');
+
+statement ok
+ATTACH 'child' AS child (TYPE scenario);
+
+query T
+SELECT child.only_in_parent();
+----
+p
+
+query TT
+SELECT macro_name, change_type FROM scenario_diff_macros('child');
+----
+only_in_parent	added
+
+# --- scenario_drop removes the scenario's macros ----------------------------------------
+
+statement ok
+DETACH child;
+
+statement ok
+CALL scenario_drop('child');
+
+query I
+SELECT count(*) FROM __anofox_scenario.scenario_macros m
+WHERE NOT EXISTS (SELECT 1 FROM __anofox_scenario.registry r WHERE r.scenario_id = m.scenario_id);
+----
+0
+
+# the macro store is read-only for SQL like the rest of the internal schema
+statement error
+DELETE FROM __anofox_scenario.scenario_macros;
+----
+<REGEX>:.*Cannot modify __anofox_scenario.scenario_macros with SQL.*
+
+# --- macros of other schemas, table macros ----------------------------------------------
+
+statement ok
+CREATE SCHEMA etl;
+
+statement ok
+CREATE MACRO etl.twice(x) AS x * 2;
+
+statement ok
+CALL scenario_create('s_schema');
+
+statement ok
+ATTACH 's_schema' AS ss (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO ss.etl.twice(x) AS x * 3;
+
+query II
+SELECT ss.etl.twice(2), etl.twice(2);
+----
+6	4
+
+statement ok
+DROP MACRO TABLE ss.mapped_orders;
+
+statement error
+SELECT * FROM ss.mapped_orders();
+----
+<REGEX>:.*mapped_orders.*
+
+query I
+SELECT count(*) FROM mapped_orders();
+----
+3
+
+query TTTT rowsort
+SELECT * FROM scenario_merge_preview('s_schema');
+----
+NULL	etl.twice	replace macro	false
+NULL	mapped_orders	drop table macro	false
+
+# --- run pinning: a merge can freeze the whole version as a materialized snapshot -------
+# (decided: a mapping version pins everything - its macros, the macros it did not change,
+# and its qualifier/code tables)
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS upper(trim(x));
+
+statement ok
+CALL scenario_create('v3', 'mapping v3');
+
+statement ok
+ATTACH 'v3' AS v3 (TYPE scenario);
+
+statement ok
+UPDATE v3.q SET tgt = 'SP3' WHERE src = 'AG';
+
+statement ok
+CREATE OR REPLACE MACRO v3.map_role(r) AS (SELECT tgt FROM q WHERE src = norm(r));
+
+query IIII
+SELECT * FROM scenario_merge('v3', snapshot := 'mapping_v3');
+----
+1	1	0	1
+
+query TT
+SELECT mode, frozen FROM scenario_list() WHERE name = 'mapping_v3';
+----
+materialized	true
+
+statement ok
+ATTACH 'mapping_v3' AS pin (TYPE scenario, READ_ONLY);
+
+# the next version changes a code row, the mapping macro and a helper macro v3 did not touch
+statement ok
+CALL scenario_create('v4');
+
+statement ok
+ATTACH 'v4' AS v4 (TYPE scenario);
+
+statement ok
+UPDATE v4.q SET tgt = 'SP4' WHERE src = 'AG';
+
+statement ok
+CREATE OR REPLACE MACRO v4.map_role(r) AS (SELECT lower(tgt) FROM q WHERE src = norm(r));
+
+query IIII
+SELECT * FROM scenario_merge('v4');
+----
+1	1	0	1
+
+statement ok
+CREATE OR REPLACE MACRO norm(x) AS 'changed after v4';
+
+query T
+SELECT map_role('AG');
+----
+NULL
+
+# a run pinned to mapping_v3 keeps v3's macros, v3's helper macros and v3's code rows
+query T
+SELECT pin.map_role(' ag ');
+----
+SP3
+
+query T
+SELECT pin.norm(' ab ');
+----
+AB
+
+query IT
+SELECT * FROM pin.mapped_orders() ORDER BY id;
+----
+1	SP3
+2	SH
+3	BP
+
+# the snapshot is frozen: nothing can change the pinned version
+statement error
+CREATE OR REPLACE MACRO pin.norm(x) AS x;
+----
+<REGEX>:.*(read-only|frozen).*
+
+# the snapshot is created in the merge's transaction: a name clash merges nothing
+statement ok
+CALL scenario_create('v5');
+
+statement ok
+ATTACH 'v5' AS v5 (TYPE scenario);
+
+statement ok
+CREATE OR REPLACE MACRO v5.map_role(r) AS 'v5';
+
+statement error
+SELECT * FROM scenario_merge('v5', snapshot := 'mapping_v3');
+----
+<REGEX>:.*mapping_v3.*already exists.*
+
+query T
+SELECT name FROM scenario_list() WHERE name = 'v5' AND merged_at IS NULL;
+----
+v5
+
+statement error
+SELECT * FROM scenario_merge('v5', snapshot := 'bad name');
+----
+<REGEX>:.*Invalid scenario name.*
+
+# --- snapshot scope: the version's schema only ------------------------------------------
+# (decided: mappings live in a schema of their own; a pinned version copies that schema's
+# tables and macros, not the whole database)
+
+statement ok
+CREATE SCHEMA mapping;
+
+statement ok
+CREATE TABLE mapping.uom (src VARCHAR PRIMARY KEY, iso VARCHAR);
+
+statement ok
+INSERT INTO mapping.uom VALUES ('ST', 'PCE');
+
+statement ok
+CREATE TABLE big_facts (id INTEGER);
+
+statement ok
+INSERT INTO big_facts VALUES (1), (2);
+
+statement ok
+CREATE MACRO main_helper() AS 'main';
+
+statement ok
+CREATE MACRO mapping.map_uom(u) AS (SELECT iso FROM mapping.uom WHERE src = upper(u));
+
+statement ok
+CREATE MACRO mapping.fact_count() AS (SELECT count(*) FROM big_facts);
+
+statement ok
+CREATE MACRO mapping.uses_helper() AS main_helper();
+
+statement ok
+CREATE MACRO mapping.no_helper() AS 'mapping only';
+
+statement ok
+CALL scenario_create('uom_v1');
+
+statement ok
+ATTACH 'uom_v1' AS u1 (TYPE scenario);
+
+statement ok
+INSERT INTO u1.mapping.uom VALUES ('KG', 'KGM');
+
+query IIII
+SELECT * FROM scenario_merge('uom_v1', snapshot := 'uom_v1_pinned', snapshot_schema := 'mapping');
+----
+1	1	0	0
+
+# only the mapping schema was copied: its table and its macros
+query T
+SELECT regexp_replace(t.table_name, '^s[0-9]+_mat_', '') FROM duckdb_tables() t, scenario_list() l
+WHERE l.name = 'uom_v1_pinned' AND t.schema_name = '__anofox_scenario'
+  AND starts_with(t.table_name, 's' || l.scenario_id || '_mat_');
+----
+mapping.uom
+
+statement ok
+ATTACH 'uom_v1_pinned' AS up (TYPE scenario, READ_ONLY);
+
+query TT
+SELECT schema_name, function_name FROM duckdb_functions()
+WHERE database_name = 'up' AND function_type IN ('macro', 'table_macro') ORDER BY ALL;
+----
+mapping	fact_count
+mapping	map_uom
+mapping	no_helper
+mapping	uses_helper
+
+query T
+SELECT up.mapping.map_uom('kg');
+----
+KGM
+
+# the base moves on; the pinned version does not
+statement ok
+UPDATE mapping.uom SET iso = 'KGX' WHERE src = 'KG';
+
+statement ok
+CREATE OR REPLACE MACRO mapping.map_uom(u) AS (SELECT lower(iso) FROM mapping.uom WHERE src = upper(u));
+
+query TT
+SELECT mapping.map_uom('kg'), up.mapping.map_uom('kg');
+----
+kgx	KGM
+
+# tables and macros outside the schema are not in the snapshot: not reachable through it,
+# also not unqualified from inside its macros (they would read the live database). A missing
+# macro may surface as DuckDB's "does not support the supplied arguments": the binder then
+# retries up.mapping.f() as the method call f(up.mapping)
+statement error
+SELECT * FROM up.big_facts;
+----
+<REGEX>:.*big_facts.*does not exist.*
+
+statement error
+SELECT up.mapping.fact_count();
+----
+<REGEX>:.*big_facts.*does not exist.*
+
+# the three-part call itself resolves in the snapshot: a sibling macro without the helper
+# works, so the failure below is the helper outside the schema, not the call
+query T
+SELECT up.mapping.no_helper();
+----
+mapping only
+
+# The helper is bound to the snapshot (up.mapping.main_helper) and is not there. DuckDB then
+# retries the call as the method call main_helper(up.mapping), because a main_helper exists
+# on the search path; the message depends on the version: 2.0 rejects the arguments, 1.5.6
+# fails to resolve the column reference "up.mapping" (bind_function_expression.cpp, dot call)
+statement error
+SELECT up.mapping.uses_helper();
+----
+<REGEX>:.*(main_helper.*does not exist|main_helper.*does not support the supplied arguments|Referenced table "up" not found).*
+
+statement error
+SELECT up.main_helper();
+----
+<REGEX>:.*main_helper.*(does not exist|does not support the supplied arguments).*
+
+# the option is checked before anything is written
+statement ok
+CALL scenario_create('uom_v2');
+
+statement ok
+ATTACH 'uom_v2' AS u2 (TYPE scenario);
+
+statement ok
+INSERT INTO u2.mapping.uom VALUES ('M', 'MTR');
+
+statement error
+SELECT * FROM scenario_merge('uom_v2', snapshot := 'uom_v2_pinned', snapshot_schema := 'no_such_schema');
+----
+<REGEX>:.*no_such_schema.*
+
+statement error
+SELECT * FROM scenario_merge('uom_v2', snapshot_schema := 'mapping');
+----
+<REGEX>:.*snapshot_schema.*snapshot.*
+
+query T
+SELECT name FROM scenario_list() WHERE name = 'uom_v2' AND merged_at IS NULL;
+----
+uom_v2
+
+# without snapshot_schema, the snapshot holds the schemas the scenario changed
+query IIII
+SELECT * FROM scenario_merge('uom_v2', snapshot := 'uom_v2_pinned');
+----
+1	1	0	0
+
+query T
+SELECT regexp_replace(t.table_name, '^s[0-9]+_mat_', '') FROM duckdb_tables() t, scenario_list() l
+WHERE l.name = 'uom_v2_pinned' AND t.schema_name = '__anofox_scenario'
+  AND starts_with(t.table_name, 's' || l.scenario_id || '_mat_');
+----
+mapping.uom

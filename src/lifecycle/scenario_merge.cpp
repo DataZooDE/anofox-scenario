@@ -17,6 +17,7 @@
 #include "lifecycle/scenario_lifecycle.hpp"
 
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_dml.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -389,6 +390,16 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 		       exists_clause + " WHEN d._op = 'U' THEN (NOT " + exists_clause + " OR " + drift_clause +
 		       ") ELSE " + drift_clause + " END AS conflict FROM " + delta_ref + " d";
 	}
+	// macro changes (docs/design/scenario-macros.md): one row each, with no
+	// table_name; the conflict mirrors scenario_merge's macro check
+	for (auto &action : ScenarioMacros::PlanMerge(context, host, *entry)) {
+		if (!sql.empty()) {
+			sql += " UNION ALL ";
+		}
+		sql += "SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(" + QML(action.key) + " AS VARCHAR) AS key, CAST(" +
+		       QML(action.action) + " AS VARCHAR) AS action, " + (action.conflict ? "true" : "false") +
+		       " AS conflict";
+	}
 	if (sql.empty()) {
 		sql = "SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(NULL AS VARCHAR) AS key, CAST(NULL AS VARCHAR) AS "
 		      "action, CAST(false AS BOOLEAN) AS conflict WHERE 1 = 0";
@@ -407,6 +418,12 @@ enum class MergeConflictPolicy { ABORT, OURS, THEIRS };
 struct MergeBindData : public TableFunctionData {
 	string name;
 	MergeConflictPolicy policy = MergeConflictPolicy::ABORT;
+	//! snapshot := '<name>': after the merge, freeze the base (every table and
+	//! macro) as a materialized scenario of that name, in the same transaction
+	string snapshot;
+	//! snapshot_schema := '<schema>': the one schema the snapshot copies
+	//! (default: the schemas the scenario changed)
+	string snapshot_schema;
 };
 
 struct MergeState : public GlobalTableFunctionState {
@@ -421,6 +438,15 @@ unique_ptr<FunctionData> MergeBind(ClientContext &context, TableFunctionBindInpu
 	}
 	result->name = input.inputs[0].GetValue<string>();
 	for (auto &param : input.named_parameters) {
+		if (param.first == "snapshot_schema" && !param.second.IsNull()) {
+			result->snapshot_schema = param.second.GetValue<string>();
+			continue;
+		}
+		if (param.first == "snapshot" && !param.second.IsNull()) {
+			result->snapshot = param.second.GetValue<string>();
+			ScenarioLifecycle::ValidateName(result->snapshot);
+			continue;
+		}
 		if (param.first == "on_conflict" && !param.second.IsNull()) {
 			auto policy = StringUtil::Lower(param.second.GetValue<string>());
 			if (policy == "abort") {
@@ -435,8 +461,14 @@ unique_ptr<FunctionData> MergeBind(ClientContext &context, TableFunctionBindInpu
 			}
 		}
 	}
-	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT};
-	names = {"tables_changed", "rows_applied", "conflicts_resolved"};
+	if (!result->snapshot_schema.empty() && result->snapshot.empty()) {
+		throw InvalidInputException("snapshot_schema := '%s' needs snapshot := '<name>': it selects what the "
+		                            "snapshot copies",
+		                            result->snapshot_schema);
+	}
+	// macros_changed is appended, so positional readers of the first three keep working
+	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT};
+	names = {"tables_changed", "rows_applied", "conflicts_resolved", "macros_changed"};
 	return std::move(result);
 }
 
@@ -939,7 +971,9 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		throw InvalidInputException("Cannot merge scenario '%s': other scenarios branch from it",
 		                            dc::Str(bind_data.name));
 	}
+	idx_t macros_changed = 0;
 	auto emit_counts = [&](idx_t tables_changed, idx_t rows_applied, idx_t conflicts_resolved) {
+		output.data[3].SetValue(0, Value::BIGINT(NumericCast<int64_t>(macros_changed)));
 		output.data[0].SetValue(0, Value::BIGINT(NumericCast<int64_t>(tables_changed)));
 		output.data[1].SetValue(0, Value::BIGINT(NumericCast<int64_t>(rows_applied)));
 		output.data[2].SetValue(0, Value::BIGINT(NumericCast<int64_t>(conflicts_resolved)));
@@ -949,14 +983,88 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	// scenario open - not frozen, merged_at NULL, deltas untouched
 	// the deltas must still fit the base's columns (#62)
 	CheckMergeShapes(context, host, *entry, true);
-	bool has_plan = ScenarioHasMergePlan(context, host, *entry);
+	if (!bind_data.snapshot.empty()) {
+		// checked before anything is written
+		if (!entry->base_catalog.empty()) {
+			throw NotImplementedException("Cannot merge scenario '%s' with snapshot := '%s': snapshots are "
+			                              "materialized scenarios, which need the host database as base",
+			                              dc::Str(bind_data.name), bind_data.snapshot);
+		}
+		if (ScenarioRegistry::Lookup(context, host, bind_data.snapshot)) {
+			throw InvalidInputException("Cannot merge scenario '%s': snapshot scenario '%s' already exists",
+			                            dc::Str(bind_data.name), bind_data.snapshot);
+		}
+	}
+	// what the snapshot copies: one schema (snapshot_schema :=) or the schemas
+	// the scenario changed (its deltas and macro changes), never the whole host
+	vector<string> snapshot_schemas;
+	if (!bind_data.snapshot.empty()) {
+		if (!bind_data.snapshot_schema.empty()) {
+			auto schema = host.GetSchema(context, dc::Ident(bind_data.snapshot_schema), OnEntryNotFound::RETURN_NULL);
+			if (!schema || bind_data.snapshot_schema == ScenarioRegistry::SCHEMA_NAME) {
+				throw InvalidInputException("Cannot merge scenario '%s': snapshot_schema '%s' does not exist in "
+				                            "database '%s'",
+				                            dc::Str(bind_data.name), bind_data.snapshot_schema,
+				                            dc::Str(host.GetName()));
+			}
+			snapshot_schemas.push_back(dc::Str(schema->name));
+		} else {
+			case_insensitive_set_t touched;
+			for (auto &delta_pair : ListDeltaTables(context, host, entry->scenario_id)) {
+				string schema_name, table_name;
+				ScenarioDelta::SplitLogicalName(delta_pair.second, schema_name, table_name);
+				touched.insert(schema_name);
+			}
+			for (auto &action : ScenarioMacros::PlanMerge(context, host, *entry)) {
+				touched.insert(action.row.schema_name);
+			}
+			if (touched.empty()) {
+				throw InvalidInputException("Cannot merge scenario '%s' with snapshot := '%s': the scenario changed "
+				                            "nothing, so there is no schema to snapshot. Name one with "
+				                            "snapshot_schema := '<schema>'",
+				                            dc::Str(bind_data.name), bind_data.snapshot);
+			}
+			snapshot_schemas.assign(touched.begin(), touched.end());
+		}
+	}
+	auto create_snapshot = [&]() {
+		if (!bind_data.snapshot.empty()) {
+			ScenarioLifecycle::CreateFrozenSnapshot(
+			    context, bind_data.snapshot,
+			    "snapshot of " + StringUtil::Join(snapshot_schemas, ", ") + " after merging scenario '" +
+			        bind_data.name + "'",
+			    snapshot_schemas);
+		}
+	};
+	// macro changes merge together with the rows (docs/design/scenario-macros.md)
+	auto macro_actions = ScenarioMacros::PlanMerge(context, host, *entry);
+	bool has_plan = ScenarioHasMergePlan(context, host, *entry) || !macro_actions.empty();
 	if (!has_plan && entry->base_catalog.empty()) {
+		create_snapshot();
 		emit_counts(0, 0, 0);
 		return;
+	}
+	if (bind_data.policy == MergeConflictPolicy::ABORT) {
+		// before anything is written
+		for (auto &action : macro_actions) {
+			if (action.conflict) {
+				throw ConstraintException(
+				    "Cannot merge scenario '%s': the base changed underneath it (macro conflict: '%s' changed in the "
+				    "base since the scenario first touched it). Rerun with on_conflict := 'ours' (scenario wins) or "
+				    "'theirs' (base wins)",
+				    dc::Str(bind_data.name), action.key);
+			}
+		}
 	}
 	MetaTransaction::Get(context).ModifyDatabase(
 	    host.GetAttached(), DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA |
 	                            DatabaseModificationType::DELETE_DATA);
+
+	if (!macro_actions.empty()) {
+		MetaTransaction::Get(context).ModifyDatabase(host.GetAttached(),
+		                                             DatabaseModificationType::CREATE_CATALOG_ENTRY |
+		                                                 DatabaseModificationType::DROP_CATALOG_ENTRY);
+	}
 
 	idx_t tables_changed = 0;
 	idx_t rows_applied = 0;
@@ -1528,7 +1636,24 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		}
 	}
 
+	// macros: CREATE OR REPLACE / DROP in the host, in this transaction. The
+	// scenario keeps its overlay rows: a merged scenario is the frozen record
+	// of the definitions it approved (and stays callable as that version)
+	for (auto &action : macro_actions) {
+		if (action.conflict) {
+			conflicts_resolved++;
+			if (bind_data.policy == MergeConflictPolicy::THEIRS) {
+				continue;
+			}
+		}
+		ScenarioMacros::Apply(context, host, action);
+		macros_changed++;
+	}
+
 	ScenarioRegistry::MarkMerged(context, host, entry->scenario_id);
+	// the pinned version: the base right after this merge (every table and
+	// macro), frozen, in the merge's transaction
+	create_snapshot();
 	emit_counts(tables_changed, rows_applied, conflicts_resolved);
 }
 
@@ -1556,6 +1681,8 @@ void ScenarioMergeBack::RegisterFunctions(ExtensionLoader &loader) {
 	                      DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, MergeBind), MergeInit);
 	dc::NameParameters(merge, {"scenario"});
 	dc::AddNamedParameter(merge, "on_conflict", LogicalType::VARCHAR);
+	dc::AddNamedParameter(merge, "snapshot", LogicalType::VARCHAR);
+	dc::AddNamedParameter(merge, "snapshot_schema", LogicalType::VARCHAR);
 	{
 		CreateTableFunctionInfo info(std::move(merge));
 		FunctionDescription desc;
@@ -1564,7 +1691,7 @@ void ScenarioMergeBack::RegisterFunctions(ExtensionLoader &loader) {
 		// The named parameter has to be listed too: a non-empty parameter_names replaces
 		// the whole rendered list, so naming only the positional argument would turn
 		// on_conflict into "col1".
-		desc.parameter_names = {"scenario", "on_conflict"};
+		desc.parameter_names = {"scenario", "on_conflict", "snapshot", "snapshot_schema"};
 		desc.categories = {"scenario"};
 		info.descriptions.push_back(std::move(desc));
 		loader.RegisterFunction(std::move(info));

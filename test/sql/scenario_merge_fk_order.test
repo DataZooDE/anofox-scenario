@@ -35,10 +35,10 @@ INSERT INTO fk1.z_parent VALUES (2, 'two');
 statement ok
 INSERT INTO fk1.a_child VALUES (200, 2);
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk1');
 ----
-2	2	0
+2	2	0	0
 
 query II
 SELECT * FROM a_child ORDER BY id;
@@ -72,10 +72,10 @@ INSERT INTO fk2.z_child VALUES (1, 7);
 statement ok
 INSERT INTO fk2.a_parent VALUES (7);
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk2');
 ----
-2	2	0
+2	2	0	0
 
 statement ok
 DETACH fk2;
@@ -97,10 +97,10 @@ INSERT INTO fk3.z_parent VALUES (3, 'three');
 statement ok
 UPDATE fk3.a_child SET pid = 3 WHERE id = 100;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk3');
 ----
-2	2	0
+2	2	0	0
 
 query II
 SELECT * FROM a_child ORDER BY id;
@@ -125,10 +125,10 @@ ATTACH 'fk4' AS fk4 (TYPE scenario);
 statement ok
 UPDATE fk4.z_parent SET name = 'TWO' WHERE id = 2;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk4');
 ----
-1	1	0
+1	1	0	0
 
 query IT
 SELECT * FROM z_parent ORDER BY id;
@@ -166,10 +166,10 @@ UPDATE fk5.checked SET u = 'bb' WHERE id = 2;
 statement ok
 BEGIN;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk5');
 ----
-1	2	0
+1	2	0	0
 
 query IIT
 SELECT * FROM checked ORDER BY id;
@@ -186,10 +186,10 @@ SELECT * FROM checked ORDER BY id;
 1	1	a
 2	2	b
 
-query III
+query IIII
 SELECT * FROM scenario_merge('fk5');
 ----
-1	2	0
+1	2	0	0
 
 statement ok
 DETACH fk5;

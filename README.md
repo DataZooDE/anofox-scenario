@@ -60,7 +60,9 @@ single file containing both a baseline and the alternatives. Typical uses:
 
 **Not a fit if** you need multiple people writing to the same scenario concurrently, you're
 working at data-lake scale across a cluster, or you need to change the *schema* inside a
-branch — DDL in scenarios is rejected by design.
+branch — DDL in scenarios is rejected by design. The one exception is macros: `CREATE [OR
+REPLACE] MACRO` and `DROP MACRO` branch like rows, so a SQL mapping can be drafted, dry-run,
+reviewed and merged like data.
 
 ---
 
@@ -188,6 +190,36 @@ as a conflict too: the scenario remembers each base row as it was when it first 
 DETACH pi;  -- handle gone, scenario data persists
 ```
 
+### 6. Branch Macros
+
+Macros branch like rows: draft a new version of a mapping macro in a scenario, dry-run it on
+the scenario's rows, review the definition diff, merge it. Every other DDL stays rejected.
+
+<!-- doc-snippets: new session -->
+```sql
+CREATE TABLE codes (src VARCHAR PRIMARY KEY, tgt VARCHAR);
+INSERT INTO codes VALUES ('AG', 'SP'), ('WE', 'SH');
+CREATE MACRO map_code(c) AS (SELECT tgt FROM codes WHERE src = c);
+
+CALL scenario_create('mapping_v2', 'map RE, ignore case');
+ATTACH 'mapping_v2' AS v2 (TYPE scenario);
+INSERT INTO v2.codes VALUES ('RE', 'BP');
+CREATE OR REPLACE MACRO v2.map_code(c) AS (SELECT tgt FROM codes WHERE src = upper(c));
+
+SELECT v2.map_code('re');   -- 'BP': the scenario's macro over the scenario's rows
+SELECT map_code('re');      -- NULL: the base is untouched
+
+SELECT macro_name, change_type FROM scenario_diff_macros('mapping_v2');
+SELECT * FROM scenario_merge('mapping_v2');   -- rows and macro, one transaction
+```
+
+To pin a version for the runs that use it, keep the mapping in a schema of its own and merge
+with `snapshot := 'mapping_v2_pinned', snapshot_schema := 'mapping'`: that schema's tables and
+macros, right after the merge, are frozen as a materialized scenario that runs attach
+read-only, so later merges never change a run in flight. See
+[Macros in the API reference](docs/API_REFERENCE.md) and the
+[design note](docs/design/scenario-macros.md).
+
 ---
 
 ## Core Concepts
@@ -293,6 +325,7 @@ scenario_create()                      Register a scenario
 | `SELECT * FROM scenario_diff(scenario, table)` | Diff against origin: `<key cols>` (every column for keyless tables), `change_type` (`added`/`removed`/`modified`), `column_name`, `old_value`, `new_value` |
 | `SELECT * FROM scenario_diff(a, b, table)` | Diff any two sides (`'main'` or any scenario); `old` = side a, `new` = side b |
 | `SELECT * FROM scenario_diff_summary(scenario)` | Per-table `rows_added / rows_modified / rows_removed` |
+| `SELECT * FROM scenario_diff_macros(scenario)` / `(a, b)` | Macro changes: `schema_name, macro_name, macro_type, change_type, old_definition, new_definition` |
 
 Diffs stream through the engine, so filters and aggregates compose normally and PK columns
 keep their native types. Tables without a PK or a declared `key_columns` are compared as bags
@@ -302,8 +335,8 @@ of rows: every column is the identity and a changed row shows as `removed` + `ad
 
 | Function | Description |
 |----------|-------------|
-| `SELECT * FROM scenario_merge_preview(scenario)` | Planned actions: `table_name, key, action, conflict`. Streaming, no side effects |
-| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'])` | Apply the delta to the base. `abort` (default) throws on conflict; `ours` = scenario wins; `theirs` = base wins. On success the scenario ends frozen with an empty delta; a scenario with nothing to merge is a no-op and stays open |
+| `SELECT * FROM scenario_merge_preview(scenario)` | Planned actions: `table_name, key, action, conflict`. Streaming, no side effects; macro changes have `table_name` NULL |
+| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name], [snapshot_schema := schema])` | Apply the delta to the base; returns `tables_changed, rows_applied, conflicts_resolved, macros_changed`. `snapshot` also freezes one schema of the result as a materialized scenario (a pinned version). `abort` (default) throws on conflict; `ours` = scenario wins; `theirs` = base wins. On success the scenario ends frozen with an empty delta; a scenario with nothing to merge is a no-op and stays open |
 
 ### Snapshots and Audit Notes
 
@@ -390,7 +423,8 @@ isolation tiers, and a map of the source tree — see
 
 ## Limitations
 
-- **DDL restrictions**: schema modifications are not permitted inside scenarios
+- **DDL restrictions**: schema modifications are not permitted inside scenarios, except
+  `CREATE [OR REPLACE] MACRO` / `DROP MACRO`
 - **Keyless tables**: tables with no PRIMARY KEY use bag semantics for UPDATE/DELETE/MERGE
   INTO, `scenario_diff` and merge-back (host and DuckLake bases). `ON CONFLICT` needs a `UNIQUE`
   conflict target. Declare `key_columns :=` for keyed matching

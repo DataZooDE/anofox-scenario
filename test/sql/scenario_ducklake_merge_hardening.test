@@ -357,10 +357,10 @@ CALL scenario_create('lake_empty', base := 'lake');
 statement ok
 CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM lake.snapshots();
 
-query III
+query IIII
 SELECT * FROM scenario_merge('lake_empty');
 ----
-0	0	0
+0	0	0	0
 
 query I
 SELECT (SELECT count(*) FROM lake.snapshots()) - n FROM snapshots_before;
@@ -385,10 +385,10 @@ DELETE FROM le.notes WHERE body = 'tmp';
 statement ok
 DETACH le;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('lake_empty');
 ----
-0	0	0
+0	0	0	0
 
 query I
 SELECT (SELECT count(*) FROM lake.snapshots()) - n FROM snapshots_before;

@@ -2,6 +2,7 @@
 
 #include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -57,6 +58,9 @@ struct LifecycleBindData : public TableFunctionData {
 	string base_catalog;
 	//! Declared row identity for keyless tables: table -> key column names
 	map<string, vector<string>> key_columns;
+	//! materialized snapshots of scenario_merge (snapshot :=): copy only the
+	//! tables and macros of these base schemas (empty = all)
+	vector<string> only_schemas;
 };
 
 struct LifecycleGlobalState : public GlobalTableFunctionState {
@@ -266,6 +270,18 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 	if (!bind_data.key_columns.empty() || bind_data.mode == "materialized" || parent) {
 		CollectBaseTables(context, base_source, base_tables);
 	}
+	if (!bind_data.only_schemas.empty()) {
+		vector<reference<TableCatalogEntry>> in_scope;
+		for (auto &table : base_tables) {
+			for (auto &schema : bind_data.only_schemas) {
+				if (StringUtil::CIEquals(dc::Str(table.get().ParentSchema().name), schema)) {
+					in_scope.push_back(table);
+					break;
+				}
+			}
+		}
+		base_tables = std::move(in_scope);
+	}
 	for (auto &declared : bind_data.key_columns) {
 		bool table_found = false;
 		for (auto &base_table : base_tables) {
@@ -331,6 +347,16 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 		    host_catalog.GetAttached(),
 		    DatabaseModificationType::CREATE_CATALOG_ENTRY | DatabaseModificationType::ALTER_TABLE |
 		        DatabaseModificationType::DROP_CATALOG_ENTRY | DatabaseModificationType::INSERT_DATA);
+	}
+
+	// macros (docs/design/scenario-macros.md): a materialized scenario keeps
+	// the base's macros as of now, like its tables; a branch inherits its
+	// parent's macro overlay, like its deltas
+	if (bind_data.mode == "materialized" && effective_base.empty()) {
+		ScenarioMacros::SnapshotBase(context, host_catalog, entry.scenario_id, bind_data.only_schemas);
+	}
+	if (parent) {
+		ScenarioMacros::CopyAll(context, host_catalog, parent->scenario_id, entry.scenario_id);
 	}
 
 	for (auto &base_table : base_tables) {
@@ -441,6 +467,7 @@ void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data
 	                                             DatabaseModificationType::DROP_CATALOG_ENTRY |
 	                                                 DatabaseModificationType::DELETE_DATA);
 	DropDeltaTables(context, host_catalog, entry->scenario_id);
+	ScenarioMacros::DeleteAll(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::DeleteDeclaredKeys(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::Delete(context, host_catalog, entry->scenario_id);
 }
@@ -712,6 +739,28 @@ void RegisterVerb(ExtensionLoader &loader, TableFunctionSet set, string descript
 }
 
 } // namespace
+
+void ScenarioLifecycle::ValidateName(const string &name) {
+	ValidateScenarioName(name);
+}
+
+void ScenarioLifecycle::CreateFrozenSnapshot(ClientContext &context, const string &name, const string &description,
+                                             const vector<string> &schemas) {
+	ValidateScenarioName(name);
+	LifecycleBindData bind_data;
+	bind_data.name = name;
+	bind_data.description = description;
+	bind_data.has_description = true;
+	bind_data.mode = "materialized";
+	bind_data.only_schemas = schemas;
+	ScenarioCreateVerb(context, bind_data);
+	auto &host_catalog = GetHostCatalog(context);
+	auto entry = ScenarioRegistry::Lookup(context, host_catalog, name);
+	if (!entry) {
+		throw InternalException("anofox_scenario: snapshot scenario '%s' was not created", name);
+	}
+	ScenarioRegistry::SetFrozen(context, host_catalog, entry->scenario_id, true);
+}
 
 void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 	{

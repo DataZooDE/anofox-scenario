@@ -228,6 +228,11 @@ RebindQueryInfo ScenarioClientState::OnFinalizePrepare(ClientContext &context, P
 	case StatementType::UPDATE_STATEMENT:
 	case StatementType::DELETE_STATEMENT:
 	case StatementType::MERGE_INTO_STATEMENT:
+	// CREATE [OR REPLACE] MACRO / DROP MACRO in a scenario write the host's
+	// macro overlay (ScenarioMacros, attributed by BeginWrite); every other
+	// DDL is refused by the scenario schema before it writes anything
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::DROP_STATEMENT:
 		break;
 	default:
 		// e.g. COPY FROM DATABASE ... TO <scenario> keeps registering the
@@ -257,6 +262,7 @@ void ScenarioClientState::ResetIfStale(ClientContext &context) {
 	auto transaction_id = MetaTransaction::Get(context).global_transaction_id;
 	if (cache_transaction != transaction_id) {
 		cache.clear();
+		macro_cache.clear();
 		cache_transaction = transaction_id;
 	}
 }
@@ -287,6 +293,33 @@ void ScenarioClientState::Invalidate(ClientContext &context, Catalog &host_catal
 	lock_guard<mutex> guard(cache_lock);
 	ResetIfStale(context);
 	cache.erase(key);
+}
+
+shared_ptr<const ScenarioClientState::MacroRows>
+ScenarioClientState::GetMacroRows(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,
+                                  const std::function<MacroRows()> &load) {
+	auto key = make_pair(idx_t(reinterpret_cast<uintptr_t>(&host_catalog.GetAttached())), scenario_id);
+	{
+		lock_guard<mutex> guard(cache_lock);
+		ResetIfStale(context);
+		auto entry = macro_cache.find(key);
+		if (entry != macro_cache.end()) {
+			return entry->second;
+		}
+	}
+	auto loaded = make_shared_ptr<const MacroRows>(load());
+	lock_guard<mutex> guard(cache_lock);
+	ResetIfStale(context);
+	macro_cache[key] = loaded;
+	return loaded;
+}
+
+void ScenarioClientState::InvalidateMacros(ClientContext &context, Catalog &host_catalog, int64_t scenario_id) {
+	auto key = make_pair(idx_t(reinterpret_cast<uintptr_t>(&host_catalog.GetAttached())), scenario_id);
+	lock_guard<mutex> guard(cache_lock);
+	ResetIfStale(context);
+	macro_cache.erase(key);
+	macro_generation++;
 }
 
 bool ScenarioRegistry::LookupDeclaredKey(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,

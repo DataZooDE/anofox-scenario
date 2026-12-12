@@ -20,10 +20,10 @@ SELECT count(*) FROM scenario_merge_preview('e');
 ----
 0
 
-query III
+query IIII
 SELECT * FROM scenario_merge('e');
 ----
-0	0	0
+0	0	0	0
 
 # not merged, not frozen
 query TT
@@ -46,10 +46,10 @@ UPDATE e.t SET v = 'z' WHERE id = 1;
 statement ok
 DETACH e;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('e');
 ----
-1	1	0
+1	1	0	0
 
 query TT
 SELECT frozen::VARCHAR, (merged_at IS NOT NULL)::VARCHAR FROM scenario_list() WHERE name = 'e';
@@ -66,15 +66,15 @@ SELECT id, v FROM t;
 statement ok
 CALL scenario_create('e2');
 
-query III
+query IIII
 SELECT * FROM scenario_merge('e2');
 ----
-0	0	0
+0	0	0	0
 
-query III
+query IIII
 SELECT * FROM scenario_merge('e2');
 ----
-0	0	0
+0	0	0	0
 
 statement ok
 CALL scenario_freeze('e2');
@@ -99,10 +99,10 @@ DELETE FROM u.t WHERE id = 3;
 statement ok
 DETACH u;
 
-query III
+query IIII
 SELECT * FROM scenario_merge('undone');
 ----
-0	0	0
+0	0	0	0
 
 query T
 SELECT (merged_at IS NULL)::VARCHAR FROM scenario_list() WHERE name = 'undone';
@@ -143,10 +143,10 @@ SELECT count(*) FROM scenario_merge_preview('net0');
 ----
 0
 
-query III
+query IIII
 SELECT * FROM scenario_merge('net0');
 ----
-0	0	0
+0	0	0	0
 
 query TT
 SELECT frozen::VARCHAR, (merged_at IS NULL)::VARCHAR FROM scenario_list() WHERE name = 'net0';
@@ -164,10 +164,10 @@ true
 statement ok
 CALL scenario_create('mat', mode := 'materialized');
 
-query III
+query IIII
 SELECT * FROM scenario_merge('mat');
 ----
-0	0	0
+0	0	0	0
 
 query TT
 SELECT frozen::VARCHAR, (merged_at IS NULL)::VARCHAR FROM scenario_list() WHERE name = 'mat';
@@ -198,10 +198,10 @@ SELECT count(*) FROM scenario_merge_preview('satisfied');
 ----
 1
 
-query III
+query IIII
 SELECT * FROM scenario_merge('satisfied');
 ----
-0	0	0
+0	0	0	0
 
 query TT
 SELECT frozen::VARCHAR, (merged_at IS NOT NULL)::VARCHAR FROM scenario_list() WHERE name = 'satisfied';

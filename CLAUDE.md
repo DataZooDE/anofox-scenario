@@ -252,13 +252,14 @@ src/
   catalog/                             # the ATTACH-based scenario catalog (v2)
     scenario_storage_extension.cpp     #   ATTACH (TYPE scenario) + BaseSource resolution
     scenario_catalog.cpp               #   Catalog impl, MarkHostWrite, freeze chokepoint
-    scenario_schema_entry.cpp          #   synthetic main schema, DDL rejection
+    scenario_schema_entry.cpp          #   synthetic main schema, DDL rejection (macros excepted)
     scenario_table_entry.cpp           #   base mirror, virtual identity columns
     scenario_scan.cpp                  #   merge-on-read scan (delta first + suppression)
     scenario_insert.cpp                #   insert sink + PK collision policy
     scenario_update_delete.cpp         #   update/delete sinks (op-transition matrix)
     scenario_delta.cpp                 #   delta/mat table management + copy helpers
     scenario_registry.cpp              #   registry v2 (caller-transaction catalog ops)
+    scenario_macros.cpp                #   macro overlay: CREATE/DROP MACRO in scenarios, scenario_diff_macros
     scenario_internal_guard.cpp        #   rejects SQL writes/DDL on __anofox_scenario (#55)
     scenario_schema_change.cpp         #   base ALTER/DROP TABLE vs. internal tables: ADD COLUMN widening, refusals (#62)
     scenario_transaction.cpp           #   transaction shim (ACID rides the host)
@@ -278,6 +279,7 @@ test/sql/
   attach_isolation.test           # base never written; scenarios independent
   attach_constraints.test         # NOT NULL/CHECK/PK vs merged state; no-PK limits
   attach_ddl.test                 # canonical DDL rejection
+  scenario_macros.test            # macros branch: overlay, binding, diff, merge, pinned versions
   attach_txn.test                 # caller-transaction semantics (ROLLBACK/COMMIT)
   attach_mixed_txn.test           # host + scenario writes in one transaction (#31)
   attach_freeze.test              # freeze/unfreeze enforcement

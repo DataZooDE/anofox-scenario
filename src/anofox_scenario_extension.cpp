@@ -10,6 +10,7 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "catalog/scenario_registry.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_internal_guard.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "anofox_scenario_banner.hpp"
@@ -58,6 +59,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScenarioLifecycle::RegisterFunctions(loader);
 	// scenario_diff / scenario_diff_summary (streaming, bind-replaced)
 	ScenarioDiff::RegisterFunctions(loader);
+	ScenarioMacros::RegisterFunctions(loader);
 	// CALL scenario_migrate(): legacy v0.1 layout -> registry v2
 	ScenarioMigrate::RegisterFunctions(loader);
 	// scenario_merge_preview + CALL scenario_merge (merge-back)

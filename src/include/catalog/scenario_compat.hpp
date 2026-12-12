@@ -17,6 +17,8 @@
 #include "duckdb_compat.hpp"
 #include "duckdb/common/error_data.hpp"
 
+#include <array>
+
 namespace dc = duckdb_compat;
 
 #include "duckdb/execution/index/art/art.hpp"
@@ -766,6 +768,57 @@ inline unique_ptr<AlterInfo> MakeAddColumnInfo(const string &catalog, const stri
                                                ColumnDefinition column) {
 	auto data = detail::MakeAlterEntryData(catalog, schema, table, 0);
 	return detail::MakeAddColumnInfo(data, std::move(column), 0);
+}
+
+//===----------------------------------------------------------------------===//
+// Qualified names of parsed table references and function calls
+//===----------------------------------------------------------------------===//
+// 2.0: BaseTableRef and FunctionExpression hold one QualifiedName
+// (GetQualifiedName / SetQualifiedName(Identifier x3)); 1.5.6: public fields,
+// catalog_name/schema_name/table_name on BaseTableRef and
+// catalog/schema/function_name on FunctionExpression.
+namespace detail {
+template <class T>
+auto RefTarget(const T &obj, int) -> decltype(obj.GetQualifiedName(), std::array<string, 3>()) {
+	const auto &qualified = obj.GetQualifiedName();
+	return {dc::QualifiedCatalog(qualified), dc::QualifiedSchema(qualified), dc::QualifiedLocalName(qualified)};
+}
+template <class T>
+auto RefTarget(const T &obj, long) -> decltype(obj.table_name, std::array<string, 3>()) {
+	return {dc::Str(obj.catalog_name), dc::Str(obj.schema_name), dc::Str(obj.table_name)};
+}
+template <class T>
+auto RefTarget(const T &obj, ...) -> decltype(obj.function_name, std::array<string, 3>()) {
+	return {dc::Str(obj.catalog), dc::Str(obj.schema), dc::Str(obj.function_name)};
+}
+template <class T>
+auto SetRefQualifier(T &obj, const string &catalog, const string &schema, int)
+    -> decltype(obj.SetQualifiedName(dc::Ident(catalog), dc::Ident(schema), dc::Ident(schema)), void()) {
+	auto local_name = RefTarget(obj, 0)[2];
+	obj.SetQualifiedName(dc::Ident(catalog), dc::Ident(schema), dc::Ident(local_name));
+}
+template <class T>
+auto SetRefQualifier(T &obj, const string &catalog, const string &schema, long)
+    -> decltype(obj.catalog_name, void()) {
+	obj.catalog_name = catalog;
+	obj.schema_name = schema;
+}
+template <class T>
+auto SetRefQualifier(T &obj, const string &catalog, const string &schema, ...) -> decltype(obj.function_name, void()) {
+	obj.catalog = catalog;
+	obj.schema = schema;
+}
+} // namespace detail
+
+//! {catalog, schema, name} of a BaseTableRef or FunctionExpression ("" = unqualified)
+template <class T>
+std::array<string, 3> RefTarget(const T &obj) {
+	return detail::RefTarget(obj, 0);
+}
+//! Qualify a BaseTableRef or FunctionExpression with catalog and schema
+template <class T>
+void SetRefQualifier(T &obj, const string &catalog, const string &schema) {
+	detail::SetRefQualifier(obj, catalog, schema, 0);
 }
 
 } // namespace scenario_compat
