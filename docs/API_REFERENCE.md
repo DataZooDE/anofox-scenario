@@ -106,7 +106,7 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
   - One difference from a plain table: if several source rows match the *same* target copy
     and would *update* it, the statement fails with `modified the same row twice` (full text:
     `Scenario <VERB> modified the same row twice within one statement - this is not supported (v1)`;
-    DuckDB core's own `MERGE` may instead raise `same target row more than once`). This is the same rule keyed scenario tables follow.
+    DuckDB core's own `MERGE` may instead raise `... same target row more than once`). This is the same rule keyed scenario tables follow.
 - **One target row matched several times** (`UPDATE ... FROM`, `DELETE ... USING`, `MERGE`
   with a non-unique source), keyed and keyless tables alike: repeated *deletes* are applied
   once, as in core - the row is deleted, counted and returned by `RETURNING` once, and two
@@ -233,7 +233,7 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
 | --- | --- | --- |
 | `anofox_scenario_suppression_hash_limit` | `4194304` | Max updated/deleted keys per table hashed in memory (~16 B each) for lock-free parallel scans; above it, scans probe the delta PK index (less RAM, serialized). `0` always uses the index. |
 | `anofox_scenario_allow_internal_writes` | `false` | Per-connection escape hatch letting SQL write/alter `__anofox_scenario` (for `IMPORT DATABASE`, `COPY FROM DATABASE`, or repair). |
-| `anofox_scenario_telemetry_enabled` | `true` | `SET anofox_scenario_telemetry_enabled = false` disables anonymous usage telemetry (load event only). Set before `SET lock_configuration = true`. To suppress the load event itself, set env `DATAZOO_DISABLE_TELEMETRY=1` (auto-off in CI). |
+| `anofox_scenario_telemetry_enabled` | `true` | `SET anofox_scenario_telemetry_enabled = false` disables anonymous usage telemetry (`extension_loaded` envelope only, EU PostHog cloud; see [TELEMETRY.md](../TELEMETRY.md)). Set before `SET lock_configuration = true`. To suppress the load event itself, set env `DATAZOO_DISABLE_TELEMETRY=1` (auto-off in CI). |
 | `datazoo_banner` | `true` | Daily interactive terminal feedback banner. Silence with `SET datazoo_banner = false;` or env `DATAZOO_NO_BANNER=1`. |
 
 ### Macros

@@ -42,9 +42,10 @@ COMPARE SCENARIOS (main, cm_delta, cm_mat) AS (
 );
 ```
 
-In `cm_delta`, `sales` shows `999` (the live base shows through). In `cm_mat`, `sales` is
-still `700` (completely isolated). That is why **freezing a delta scenario is *not* a
-point-in-time snapshot** — freeze a *materialized* or *DuckLake* scenario instead.
+In the comparison output, `main` and `cm_delta` both show `999` for `sales` (the live base
+shows through in `cm_delta`), while `cm_mat` still shows `700` (completely isolated). That is
+why **freezing a delta scenario is *not* a point-in-time snapshot** — freeze a *materialized*
+or *DuckLake* scenario instead.
 
 > **Under the hood:** See [Storage & Read Path — Isolation Tiers](../architecture/storage-and-read-path.md#isolation-tiers)
 > for how lazy deltas, materialized `s<id>_mat_*` copies, and DuckLake `AT (TIMESTAMP => ...)`
@@ -124,7 +125,9 @@ names to resolve back to the base tables.
   - Always `DETACH` before `DROP SCENARIO`.
   - Drop child branches **before** dropping or merging a parent (a merged branch still counts
     until dropped).
-  - Merging a branch applies **its parent's changes too** — do not merge the parent afterwards.
+  - Merging a branch applies **its parent's changes too** — do not merge the parent afterwards
+    (re-merging the parent then flags every changed row as a conflict; see
+    [04 §4](04-safe-changes-and-merge.md#4-merging-a-branch)).
 
 > **Under the hood:** See [Catalog & Transactions](../architecture/catalog-and-transactions.md)
 > and [Merge-Back & Drift](../architecture/merge-back-and-drift.md).

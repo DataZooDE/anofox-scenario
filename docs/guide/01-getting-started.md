@@ -23,6 +23,7 @@ for locally built extensions):
 git clone --recurse-submodules https://github.com/DataZooDE/anofox-scenario.git
 cd anofox-scenario
 GEN=ninja make
+make test
 ./build/release/duckdb -unsigned -c "LOAD 'build/release/extension/anofox_scenario/anofox_scenario.duckdb_extension'; SELECT count(*) FROM scenario_list();"
 ```
 

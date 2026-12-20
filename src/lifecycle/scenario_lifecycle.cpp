@@ -834,7 +834,7 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		// against, even though the name list above also spans the named parameters.
 		CreateTableFunctionInfo info(MakeVerbSet("scenario_create", LifecycleExecute<ScenarioCreateVerb>, true));
 		const string create_doc =
-		    "Register a scenario. 'materialized' mode copies every base table, the default 'delta' mode "
+		    "Register a scenario. 'materialized' mode copies every base table and base macro, the default 'delta' mode "
 		    "stores only what changed; from_scenario branches off an existing scenario; base uses another "
 		    "attached catalog; key_columns declares row identity for tables without a primary key.";
 		info.descriptions.push_back(ScenarioDoc(

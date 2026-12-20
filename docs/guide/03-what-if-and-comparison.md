@@ -135,7 +135,7 @@ COMPARE (
 );
 ```
 
-Output includes a `scenario` column with `'main'` (or base) and `'what_if'` so you can wrap
+Output includes a `scenario` column with `'main'` and `'what_if'` so you can wrap
 it in `PIVOT` or feed it straight into `anofox_plot`.
 
 **Omit `COMPARE` to return only the counterfactual world:**

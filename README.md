@@ -68,6 +68,11 @@ you the rows you touched — not a copy.
 - [Is This for You?](#is-this-for-you)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+  - [1. Create, Edit & Inspect a Scenario](#1-create-edit--inspect-a-scenario)
+  - [2. Branch & Freeze](#2-branch--freeze)
+  - [3. Preview, Merge Back & Clean Up](#3-preview-merge-back--clean-up)
+  - [4. Branch SQL Macros](#4-branch-sql-macros)
+  - [5. DuckDB 1.5.6 Portable Surface](#5-duckdb-156-portable-surface)
 - [Core Concepts](#core-concepts)
 - [Multi-Language Support (Python)](#multi-language-support-python)
 - [Documentation & Runnable Examples](#documentation--runnable-examples)
@@ -373,7 +378,7 @@ Documentation is structured as **two interlinked streams** — jump straight to 
 |---|---|---|
 | `anofox_scenario_suppression_hash_limit` | `4194304` | Max `U`/`D` keys hashed in memory per table for parallel scans (`0` = always index probe) |
 | `anofox_scenario_allow_internal_writes` | `false` | Escape hatch allowing SQL writes/DDL on `__anofox_scenario` (for `IMPORT DATABASE` / repair) |
-| `anofox_scenario_telemetry_enabled` | `true` | Anonymous load-event telemetry (also `DATAZOO_DISABLE_TELEMETRY=1`; auto-off in CI) |
+| `anofox_scenario_telemetry_enabled` | `true` | Anonymous load-event telemetry to EU PostHog cloud (also `DATAZOO_DISABLE_TELEMETRY=1`; auto-off in CI). See [TELEMETRY.md](TELEMETRY.md) |
 | `datazoo_banner` | `true` | Daily interactive terminal banner (also `DATAZOO_NO_BANNER=1`) |
 
 Full parameter details, edge cases, and examples: [docs/API_REFERENCE.md](docs/API_REFERENCE.md).
@@ -385,7 +390,7 @@ Full parameter details, edge cases, and examples: [docs/API_REFERENCE.md](docs/A
 Install the bundled [Claude Code](https://claude.com/claude-code) plugin so your assistant knows
 every 4-tier SQL statement, portable function, constraint rule, and error message:
 
-```
+```text
 /plugin marketplace add DataZooDE/anofox-scenario
 /plugin install anofox-scenario@anofox-scenario
 ```
@@ -459,10 +464,11 @@ Complete list: [docs/API_REFERENCE.md](docs/API_REFERENCE.md#macros).
 If `anofox_scenario` misbehaves, please [open an issue](https://github.com/DataZooDE/anofox-scenario/issues)
 with a minimal reproducer. Unexpected internal errors from scenario functions include that link.
 
-The extension emits an anonymous `extension_loaded` telemetry event (version + platform only);
-disable with `SET anofox_scenario_telemetry_enabled = false;` (or env
-`DATAZOO_DISABLE_TELEMETRY=1`, auto-off in CI). Silence the daily interactive terminal banner
-with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`.
+The extension emits an anonymous `extension_loaded` telemetry event to the EU PostHog cloud
+(envelope only — version, platform, no user data or SQL; details in
+[TELEMETRY.md](TELEMETRY.md)). Disable with `SET anofox_scenario_telemetry_enabled = false;`
+(or env `DATAZOO_DISABLE_TELEMETRY=1`, auto-off in CI). Silence the daily interactive terminal
+banner with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`.
 
 ---
 
