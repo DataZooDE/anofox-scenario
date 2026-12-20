@@ -22,10 +22,16 @@
 #endif
 
 
+#ifdef EXT_VERSION_ANOFOX_SCENARIO
+#define ANOFOX_SCENARIO_BANNER_VERSION EXT_VERSION_ANOFOX_SCENARIO
+#else
+#define ANOFOX_SCENARIO_BANNER_VERSION "dev"
+#endif
+
 // Deliberately outside namespace duckdb: the banner library is DuckDB-agnostic
 // and the guard macro refers to this object from every guarded source file.
 const datazoo::BannerInfo ANOFOX_SCENARIO_BANNER {
-    "anofox_scenario", "0.1.0", "https://github.com/DataZooDE/anofox-scenario"};
+    "anofox_scenario", ANOFOX_SCENARIO_BANNER_VERSION, "https://github.com/DataZooDE/anofox-scenario"};
 
 namespace duckdb {
 

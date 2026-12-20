@@ -196,3 +196,54 @@ ALTER TABLE orders ADD COLUMN tax DECIMAL(10,2);         -- real table, after th
 UPDATE bt.orders SET tax = round(amount * 0.19, 2);      -- backfill in the scenario
 SELECT table_name, action, conflict, count(*) AS n FROM scenario_merge_preview('backfill_tax') GROUP BY ALL;
 ```
+
+## Mapping macros
+
+A mapping macro and its code table change together in one scenario, are dry-run together,
+reviewed and merged together (the merge approves the new version):
+
+```sql
+-- doc-snippets: new session
+CREATE TABLE uom (src VARCHAR PRIMARY KEY, iso VARCHAR);
+INSERT INTO uom VALUES ('ST', 'PCE'), ('KG', 'KGM');
+CREATE TABLE lines (id INTEGER PRIMARY KEY, unit VARCHAR);
+INSERT INTO lines VALUES (1, 'ST'), (2, 'kg'), (3, 'M');
+CREATE MACRO map_uom(u) AS (SELECT iso FROM uom WHERE src = u);
+CREATE MACRO mapped_lines() AS TABLE SELECT id, map_uom(unit) AS iso FROM lines;
+
+CALL scenario_create('uom_v2', 'case-insensitive units, add M');
+ATTACH 'uom_v2' AS u2 (TYPE scenario);
+INSERT INTO u2.uom VALUES ('M', 'MTR');
+CREATE OR REPLACE MACRO u2.map_uom(u) AS (SELECT iso FROM uom WHERE src = upper(u));
+
+-- dry run: the scenario's macros over the scenario's rows
+SELECT * FROM u2.mapped_lines() ORDER BY id;
+
+SELECT macro_name, change_type, old_definition, new_definition FROM scenario_diff_macros('uom_v2');
+SELECT * FROM scenario_merge_preview('uom_v2');
+```
+
+Show the user the definition diff and the dry-run result, then merge after their yes:
+
+```sql
+SELECT * FROM scenario_merge('uom_v2');
+SELECT * FROM mapped_lines() ORDER BY id;   -- the base now runs v2
+```
+
+- Write the macro with **unqualified** table names: through the scenario they read the
+  scenario's rows, after the merge the base's. `u2.uom` inside the body would keep pointing at
+  the scenario.
+- A macro **conflicts** when the base changed it since the scenario first touched it; the
+  preview flags it and the `on_conflict` policies work as for rows.
+- To pin the approved version for runs that use it, keep mappings in a schema of their own and
+  merge with `snapshot := 'uom_v2_pinned', snapshot_schema := '<schema>'` (or DuckDB 2.0+
+  `MERGE SCENARIO uom_v2 SNAPSHOT uom_v2_pinned SCHEMA <schema>`). See
+  `anofox-scenario-snapshot-audit`, `recipes.md` ("Mapping versions").
+
+## DuckDB 2.0+ SQL syntax equivalents
+
+After `SET active_grammar_extensions = ['scenario'];` (or `SET current_dialect = 'scenario';`):
+- `DIFF SCENARIO price_fix ON products` (instead of `scenario_diff`)
+- `CREATE SCENARIO reclass WITH KEYS (ledger (entry_no))` / `ALTER SCENARIO reclass ADD KEYS (...)`
+- `CREATE SCENARIO close_orders OVER lake WITH KEYS (orders (id))`
+- `MERGE SCENARIO close_orders ON CONFLICT ABORT` / `DROP SCENARIO IF EXISTS close_orders`

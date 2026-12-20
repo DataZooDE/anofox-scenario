@@ -5,13 +5,13 @@
     "url": "https://github.com/DataZooDE"
   },
   "metadata": {
-    "description": "Claude Code skills for anofox_scenario, Git-like branching for DuckDB tables."
+    "description": "Claude Code skills for anofox-scenario: Git-like branching, 4-tier scenario SQL, ephemeral WHAT IF, and audit snapshots for DuckDB."
   },
   "plugins": [
     {
       "name": "anofox-scenario",
       "source": "./plugins/anofox-scenario",
-      "description": "Git-like branching skills for the anofox_scenario DuckDB extension — what-if planning with scenario variants, dry-running changes and merging them back, frozen snapshots and audit trails, plus a semantics and error reference.",
+      "description": "Git-like branching & 4-tier scenario SQL skills for the anofox_scenario DuckDB extension — what-if planning (COMPARE SCENARIOS, AT (SCENARIO => ...), ephemeral WHAT IF), safe dry runs & conflict-aware merges (DIFF/PREVIEW MERGE/MERGE SCENARIO), frozen snapshots & branching SQL macros, plus a full reference.",
       "keywords": [
         "duckdb",
         "branching",

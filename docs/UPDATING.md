@@ -29,11 +29,19 @@ backports (e.g. `Identifier`, `CreateInfo::SetSchema`).
   unique masks, table filters, `PhysicalMergeInto`, ...) live in
   `src/include/catalog/scenario_compat.hpp` (namespace `scenario_compat`), in the same style.
 
-Rules of thumb for the 2.0 port (details in `docs/spec/architecture.md`, *DuckDB versions*):
+Rules of thumb for the 2.0 port (details in [docs/architecture/duckdb-compatibility.md](architecture/duckdb-compatibility.md)):
 
 - Catalog, schema, table and column names: `dc::Ident(string)` into DuckDB, `dc::Str(x)` out of
   it (2.0's `Identifier` converts explicitly both ways, and formats quoted in error messages -
   pass `dc::Str(...)` to exception arguments).
+- **CMake feature probes, never `__has_include`:** `CMakeLists.txt` probes
+  `${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}` directly (not system include paths like
+  `/usr/include/duckdb`) to define `DUCKDB_COMPAT_CREATE_TRIGGER` and
+  `ANOFOX_SCENARIO_HAS_PEG_GRAMMAR` (`1` on DuckDB 2.0, `0` on 1.5.6). Run
+  `scripts/check_compat_stray_headers.sh` to verify no compat header leaks from system paths.
+- **macOS `type_info` exception catching:** loadable extensions can hold distinct `type_info`
+  addresses from core DuckDB on macOS. Catch `std::exception &` and test with
+  `scenario_compat::IsException(ex, ExceptionType::...)` instead of catching specific DuckDB exception types.
 - 2.0 vectors carry their own size: size chunks with `SetChildCardinality(n)` (on 1.5.6 the same
   as `SetCardinality`), standalone vectors filled in place with `dc::SetVectorSize`, constant
   vectors with `dc::ReferenceValue(vector, value, count)`.
@@ -63,6 +71,16 @@ Rules of thumb for the 2.0 port (details in `docs/spec/architecture.md`, *DuckDB
    the shell needs `-unsigned` plus an explicit `LOAD '<path>'`.
 5. DuckLake tests (`DUCKLAKE_TESTS=1`) need published ducklake binaries for the build's DuckDB
    version (core publishes them for tagged releases such as v2.0.1, not for pre-release commits).
+6. **Verify PEG grammar rules & stray headers on 2.0.x bumps:** check core rule names referenced
+   in `src/catalog/scenario_grammar.cpp` (`Statement`, `DescribeStatement`, `ShowByName`,
+   `SelectAtom`, `InnerTableRef`, `SelectStatementInternal`, `BaseTableName`, `ColIdOrString`,
+   `TableAlias`, `TableAliasColon`, `SampleClause`, `Parens`, `List`, `IfExists`,
+   `MergeIntoStatement` — or list all referenced names with
+   `grep -oE "(PrependChoice|AddRule)\(\"[A-Za-z]+\"" src/catalog/scenario_grammar.cpp`), and run:
+   - `scripts/check_compat_stray_headers.sh`
+   - `GEN=ninja make release && make check-docs && make check-examples`
+   - `DOC_SNIPPETS_FORCE_NO_PEG=1 python3 scripts/check_doc_snippets.py` (verifies DuckDB 1.5.6
+     skip behavior locally without rebuilding 1.5.6).
 
 Where a DuckDB release legitimately changes a result, keep the test and make it accept both
 lines rather than dropping it. Current cases:
@@ -77,6 +95,12 @@ lines rather than dropping it. Current cases:
   scenario's `same row twice` check; `WHEN MATCHED THEN DELETE` matched twice deletes the row once
   on 1.5 but fails on 2.0, on plain tables as on scenarios - the test runs it with
   `statement maybe` against a plain-table oracle and requires the same end state.
+- `scenario_grammar_activation.test`, `scenario_ddl_syntax.test`,
+  `scenario_diff_merge_syntax.test`, `scenario_tier3_reads.test`, `scenario_what_if.test`,
+  `scenario_anofox_domains.test`: DuckDB 2.0+ PEG syntax tests. On DuckDB 1.5.6,
+  `ANOFOX_SCENARIO_HAS_PEG_GRAMMAR` is `0` (`ScenarioGrammar::Register` is a no-op) while the
+  backing table functions (`scenario_create_attach`, `scenario_table`, `scenario_compare`,
+  `scenario_eval`, `scenario_what_if`) compile and run identically on both lines.
 
 ## Finding out what changed
 

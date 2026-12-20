@@ -486,7 +486,7 @@ PhysicalOperator &ScenarioCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	}
 	if (op.on_conflict_info.action_type != OnConflictAction::THROW) {
 		throw NotImplementedException(
-		    "ON CONFLICT clauses on scenario tables are not supported yet (planned for v0.4)");
+		    "ON CONFLICT clauses on scenario tables are not supported on this insert path");
 	}
 	auto &entry = op.table.Cast<ScenarioTableEntry>();
 	if (!op.column_index_map.empty()) {
