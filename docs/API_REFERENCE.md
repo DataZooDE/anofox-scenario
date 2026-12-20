@@ -1,6 +1,10 @@
+> **User Guide / Reference (Stream 1)** · [Docs Hub](README.md) · [Getting Started](guide/01-getting-started.md) · [Architecture (Stream 2)](architecture/README.md)
+
 # anofox-scenario API Reference
 
-This document describes the SQL API for the anofox-scenario DuckDB extension.
+This document is the canonical SQL API reference for the `anofox_scenario` DuckDB extension.
+New to scenarios? Start with [01 Getting Started](guide/01-getting-started.md) and the
+runnable [`examples/`](../examples/README.md) scripts.
 
 > **Using an AI assistant?** The [Claude Code plugin](../README.md#-claude-code-skills-ai-pair-programming)
 > packages this reference and the common workflows (what-if planning, dry-run and merge,
@@ -100,8 +104,9 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
     do. Without a `UNIQUE` constraint to target you get DuckDB's own binder error (`There are
     no UNIQUE/PRIMARY KEY constraints ...`).
   - One difference from a plain table: if several source rows match the *same* target copy
-    and would *update* it, the statement fails with `modified the same row twice` (plain DuckDB
-    silently applies one of the matches). This is the same rule keyed scenario tables follow.
+    and would *update* it, the statement fails with `modified the same row twice` (full text:
+    `Scenario <VERB> modified the same row twice within one statement - this is not supported (v1)`;
+    DuckDB core's own `MERGE` may instead raise `same target row more than once`). This is the same rule keyed scenario tables follow.
 - **One target row matched several times** (`UPDATE ... FROM`, `DELETE ... USING`, `MERGE`
   with a non-unique source), keyed and keyless tables alike: repeated *deletes* are applied
   once, as in core - the row is deleted, counted and returned by `RETURNING` once, and two
@@ -115,19 +120,21 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
   rolls back) both sides atomically. Writing to a genuinely different attached database in the
   same transaction is still refused by the single-writer rule, with an error naming the
   scenario (`Cannot write to scenario '<name>': this transaction already modified database
-  ...`). Writes in a `READ ONLY` transaction, through a scenario attached `READ_ONLY`, or to a
-  frozen scenario fail at the start of execution, even when they would touch zero rows. Like
+  ...`). Writes in a `READ ONLY` transaction, through a scenario attached `READ_ONLY` (fails
+  with `Cannot write to scenario '…': it is attached in read-only mode (as '…')`), or
+  to a frozen scenario fail at the start of execution, even when they would touch zero rows. Like
   core, these checks run at `EXECUTE`, not `PREPARE`: a write prepared in a read-only
   transaction (or while the scenario is frozen) runs once the executing transaction allows it.
 - **Read-only host:** when the host database is read-only - attached `READ_ONLY`, or the whole
   instance opened read-only (`access_mode = READ_ONLY`) - every function that would change the
-  registry or a table (`scenario_create`, `scenario_drop`, `scenario_freeze`,
+  registry or a table (`scenario_create`, `scenario_create_attach`, `scenario_drop`, `scenario_freeze`,
   `scenario_unfreeze`, `scenario_merge`, `scenario_refresh`, `scenario_migrate`) fails up front
   with the error a write through an attached scenario gets (`Cannot write to scenario '<name>':
   its host database '<host>' is attached in read-only mode`; `scenario_migrate`: `Cannot migrate
   scenarios: the host database '<host>' is attached in read-only mode`), even when it would
   change nothing (#66). Reads keep working: `scenario_list`, `scenario_diff`, `scenario_diff_summary`,
-  `scenario_merge_preview` and `ATTACH ... (TYPE scenario)`. Attaching a scenario opens no
+  `scenario_diff_macros`, `scenario_merge_preview`, `scenario_table`, `scenario_compare`,
+  `scenario_eval`, `scenario_what_if`, and `ATTACH ... (TYPE scenario)`. Attaching a scenario opens no
   file: it looks the name up in the host's registry and reads the host (or the already attached
   base catalog the scenario names), so `enable_external_access = false` stays effective.
 - **Reads under concurrency:** a transaction keeps reading its own snapshot of a scenario even
@@ -220,11 +227,20 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
   scenario's underlying host catalog (`ScenarioCatalog::ResolveHostCatalog`) and continue to
   work normally. `USE` the host database again (`memory`, or the file's stem) when you want
   unqualified table names to refer to the base tables again.
-- **Telemetry:** the extension sends anonymous usage telemetry (an `extension_loaded` event
-  with extension version and platform). Setting:
-  | Setting | Default | Meaning |
-  | --- | --- | --- |
-  | `anofox_scenario_telemetry_enabled` | `true` | `SET anofox_scenario_telemetry_enabled = false` turns it off for the process. Set it before `SET lock_configuration = true`, which freezes every option. The load event itself fires during `LOAD`; to suppress it as well, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before starting. Telemetry is off automatically in common CI environments (`CI`, `GITHUB_ACTIONS`, ...). |
+### Settings & Telemetry
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `anofox_scenario_suppression_hash_limit` | `4194304` | Max updated/deleted keys per table hashed in memory (~16 B each) for lock-free parallel scans; above it, scans probe the delta PK index (less RAM, serialized). `0` always uses the index. |
+| `anofox_scenario_allow_internal_writes` | `false` | Per-connection escape hatch letting SQL write/alter `__anofox_scenario` (for `IMPORT DATABASE`, `COPY FROM DATABASE`, or repair). |
+| `anofox_scenario_telemetry_enabled` | `true` | `SET anofox_scenario_telemetry_enabled = false` disables anonymous usage telemetry (load event only). Set before `SET lock_configuration = true`. To suppress the load event itself, set env `DATAZOO_DISABLE_TELEMETRY=1` (auto-off in CI). |
+| `datazoo_banner` | `true` | Daily interactive terminal feedback banner. Silence with `SET datazoo_banner = false;` or env `DATAZOO_NO_BANNER=1`. |
+
+### Macros
+
+(See also [User Guide: Macros](guide/05-snapshots-macros-and-audit.md#3-branching-sql-macros--schema-scoped-run-pinning) and [Architecture: Schema Evolution & Macros](architecture/schema-evolution-and-macros.md).)
+
+**Scenario naming rules:** names must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 63 characters.
 
 **Remaining limitations** (clean errors; everything else from the v1 list has shipped)
 
@@ -234,6 +250,10 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
 | A scenario that deletes a referenced parent row together with its children cannot be merged: DuckDB refuses deleting a row referenced by FOREIGN KEY in the transaction that deletes the referencing rows (plain DuckDB behaves the same). The same holds for an update that changes a referenced parent's key or another indexed column | merge the child deletions first (a scenario of their own), then the parent's |
 | Views with *qualified* table references keep reading their explicit target (unqualified references rebind to scenario tables) | documented semantics |
 | DuckLake merge-back: lake apply commits in its own transaction (autocommit required, no cross-catalog 2PC) | the lake commit is tagged; if the host bookkeeping fails afterwards, re-running `scenario_merge` finishes it without re-applying. Refused if the scenario was written to in between |
+| Non-DuckDB / DuckLake `RETURNING` limits | keyed `DELETE ... RETURNING` and any `MERGE INTO ... RETURNING` on non-DuckDB bases are not supported (`SELECT` affected rows beforehand) |
+| `INSERT ... DEFAULT VALUES` (source-less `INSERT`) | rejected on persistent scenario tables (`INSERT without a source is not supported for scenario tables`) |
+| `WHAT IF` / `scenario_what_if` constraints | pure algebraic CTE rewrite does **not** enforce table constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `FOREIGN KEY`); use `CREATE SCENARIO` to validate constraints |
+| Tier 3 macro dispatch | `COMPARE SCENARIOS`, `IN SCENARIO`, and unattached `scenario_table` over views rewrite table/view references only and do **not** dispatch scenario-branched macros; attach and qualify `alias.macro(...)` or `USE SCENARIO alias` instead |
 | Base schema changes other than `ADD COLUMN` (drop/rename/retype a column, rename/drop the table) of a table a scenario has unmerged changes to | refused at the `ALTER` / `DROP`: merge or drop the scenario first. `CREATE OR REPLACE TABLE` and `DROP SCHEMA ... CASCADE` are not intercepted: a replaced table with other columns fails the scenario's next use of it with `cannot use table`, a dropped one fails `scenario_merge` with `base table '…' no longer exists` |
 | Keyless scenarios written before v0.4.1: keyless `UPDATE`/`DELETE` needs the delta upgraded first, which happens on a plain `ATTACH` (autocommit or a transaction already writing the host, not `READ_ONLY`, no other transaction active on the host). Otherwise ATTACH succeeds, reads are correct, and the DML error asks to re-`ATTACH` | reads and `INSERT` are unaffected |
 
@@ -278,20 +298,25 @@ DROP SCENARIO IF EXISTS opt;
 - **Contextual keywords:** none of the syntax keywords (`scenario`, `scenarios`, `diff`,
   `against`, `vs`, `preview`, `unfreeze`, `keys`, `compare`, `what`, `macros`, `snapshot`,
   `conflict`, `abort`, `ours`, `theirs`, `over`, `materialized`) become reserved keywords, so
-  existing tables, columns, and CTEs with those names keep working. `FREEZE` and `AT` are
-  existing DuckDB type-name keywords, so a scenario literally named `freeze` or `at` must be
-  quoted (`"freeze"` or `'freeze'`).
+  existing tables, columns, and CTEs with those names keep working. `ScenarioIdent` clauses
+  accept bare identifiers, `"..."`, or `'...'`, whereas `AT (SCENARIO => Expression)` takes a
+  SQL expression (so quote `'opt'`, or pass a constant `VARCHAR` expression). `FREEZE` and `AT`
+  are existing DuckDB type-name keywords, so a scenario literally named `freeze` or `at` must
+  be quoted (`"freeze"` or `'freeze'`).
+- **Off by default on DuckDB 2.0+:** run `SET active_grammar_extensions = ['scenario'];`
+  (composable, recommended) or `SET current_dialect = 'scenario';` (exclusive) per connection
+  after `LOAD anofox_scenario;`.
 
 ### Tier 1 — Lifecycle & Catalog DDL
 
 | Statement | Lowers to / Semantics |
 | --- | --- |
-| `CREATE [MATERIALIZED] SCENARIO <name> [FROM <parent> \| OVER <base>] [WITH KEYS (tbl (c1, c2), ...)] [COMMENT '...']` | `scenario_create(...)` — transactional (`BEGIN` / `ROLLBACK` supported). `WITH KEYS` accepts `tbl` or `schema.tbl` (dotted names quoted like `"a.b"`) and refuses catalog qualifiers (`Catalog qualifiers are not permitted in …`). |
-| `CREATE [MATERIALIZED] SCENARIO <name> ... ATTACH [AS <alias>]` | `scenario_create_attach(...)` — **autocommit-only**: fails inside an explicit transaction with `CREATE SCENARIO ... ATTACH requires autocommit (run outside an explicit transaction)`. On attach failure (e.g., alias collision), scenario creation rolls back atomically. |
-| `ATTACH SCENARIO <name> [AS <alias>] [READ ONLY]` | `ATTACH '<name>' AS <alias> (TYPE scenario [, READ_ONLY])`. |
+| `CREATE [MATERIALIZED] SCENARIO <name> [FROM <parent> \| OVER <base>] [WITH KEYS (tbl (c1, c2), ...)] [COMMENT '...']` | `scenario_create(...)` — transactional (`BEGIN` / `ROLLBACK` supported). Option clauses (`FROM`/`OVER`, `WITH KEYS`, `COMMENT`) may appear in any order (at most once each). `COMMENT` takes a string literal only (not an expression) and lowers to the `description` positional argument. No `IF NOT EXISTS`. `WITH KEYS` accepts `tbl` or `schema.tbl` (dotted names quoted like `"a.b"`) and refuses catalog qualifiers (`Catalog qualifiers are not permitted in …`). |
+| `CREATE [MATERIALIZED] SCENARIO <name> ... ATTACH [AS <alias>]` | `scenario_create_attach(...)` — **autocommit-only**: fails inside an explicit transaction with `CREATE SCENARIO ... ATTACH requires autocommit (run outside an explicit transaction)`. `ATTACH [AS alias]` must come last and does not accept `READ ONLY`. On attach failure (e.g., alias collision), scenario creation rolls back atomically. |
+| `ATTACH SCENARIO <name> [AS <alias>] [READ ONLY]` | `ATTACH '<name>' AS <alias> (TYPE scenario [, READ_ONLY])`. No `IF NOT EXISTS`. |
 | `DETACH SCENARIO [IF EXISTS] <alias>` | `DETACH [IF EXISTS] <alias>`. |
-| `USE SCENARIO <alias>` | Switches the session's default catalog to `<alias>`. Host catalog unwrapping keeps `SHOW SCENARIOS`, `DIFF SCENARIO`, `PREVIEW MERGE SCENARIO`, `MERGE SCENARIO`, and `scenario_*()` functions working. |
-| `ALTER SCENARIO <name> FREEZE \| UNFREEZE \| ADD KEYS (tbl (c1, c2), ...)` | `scenario_freeze` / `scenario_unfreeze` / `scenario_refresh(..., key_columns := ...)`. |
+| `USE SCENARIO <alias>` | Switches the session's default catalog to `<alias>` (single identifier; not `alias.schema`). Host catalog unwrapping keeps `SHOW SCENARIOS`, `DIFF SCENARIO`, `PREVIEW MERGE SCENARIO`, `MERGE SCENARIO`, and `scenario_*()` functions working. |
+| `ALTER SCENARIO <name> FREEZE \| UNFREEZE \| ADD KEYS (tbl (c1, c2), ...)` | `scenario_freeze` / `scenario_unfreeze` / `scenario_refresh(..., key_columns := ...)`. `ADD KEYS` is refused on frozen and materialized scenarios (same errors as `scenario_refresh`). |
 | `FREEZE SCENARIO <name>` / `UNFREEZE SCENARIO <name>` | `scenario_freeze` / `scenario_unfreeze`. |
 | `DROP SCENARIO [IF EXISTS] <name>` | `scenario_drop(..., [if_exists := true])`. |
 | `SHOW SCENARIOS` | Composable query over `scenario_list()` (works standalone, in CTEs, and in subqueries). |
@@ -301,44 +326,80 @@ DROP SCENARIO IF EXISTS opt;
 | Statement | Lowers to / Semantics |
 | --- | --- |
 | `DIFF SCENARIO <s>` | `SELECT * FROM scenario_diff_summary('<s>')` (composable). |
-| `DIFF SCENARIO <s> ON <table>` | `SELECT * FROM scenario_diff('<s>', '<logical_table>')` (composable; dotted/schema-qualified names supported; catalog qualifiers rejected). |
-| `DIFF SCENARIO <a> AGAINST\|TO\|VS <b> ON <table>` | `SELECT * FROM scenario_diff('<a>', '<b>', '<logical_table>')` (composable). |
-| `DIFF SCENARIO <s> [AGAINST\|TO\|VS <b>] MACROS` | `SELECT * FROM scenario_diff_macros('<s>' [, '<b>'])` (composable). |
+| `DIFF SCENARIO <s> ON <table>` | `SELECT * FROM scenario_diff('<s>', '<logical_table>')` (composable; dotted/schema-qualified names supported; **all** catalog qualifiers rejected, including the host catalog). |
+| `DIFF SCENARIO <a> AGAINST\|TO\|VS <b> ON <table>` | `SELECT * FROM scenario_diff('<a>', '<b>', '<logical_table>')` (composable; `old_value` from `<a>`, `new_value` from `<b>`). |
+| `DIFF SCENARIO <s> [AGAINST\|TO\|VS <b>] MACROS` | `SELECT * FROM scenario_diff_macros('<s>' [, '<b>'])` (composable; `'main'` matched case-insensitively). |
 | `PREVIEW MERGE SCENARIO <s>` | `SELECT * FROM scenario_merge_preview('<s>')` (composable; only this preview form is supported). |
-| `MERGE SCENARIO <s> [ON CONFLICT ABORT\|OURS\|THEIRS] [SNAPSHOT <snap> [SCHEMA <schema>]]` | `CALL scenario_merge(...)`. Does not collide with DuckDB's `MERGE INTO` (even on a table literally named `scenario`). |
+| `MERGE SCENARIO <s> [ON CONFLICT ABORT\|OURS\|THEIRS] [SNAPSHOT <snap> [SCHEMA <schema>]]` | `CALL scenario_merge(...)` (`ON CONFLICT` and `SNAPSHOT` may appear in either order). Does not collide with DuckDB's `MERGE INTO` (even on a table literally named `scenario`). |
 
 ### Tier 3 — Zero-ATTACH Reads & Multi-Scenario Fan-Out
 
-- **`FROM <table> AT (SCENARIO => '<name>')`** (backed by `scenario_table`): reads a table or
-  host view as of `<name>` without `ATTACH`. When the scenario is already attached on the
-  host, it routes through the attached `ScenarioCatalog` fast path (parallel suppression and
-  index point lookups); otherwise it builds a read-only merged relation (`'main'` falls back to
-  the host table when no scenario is named `'main'`). Preserves the implicit table alias and
-  does not collide with DuckDB's `AT (VERSION|TIMESTAMP => ...)`.
+- **`FROM <table> AT (SCENARIO => '<name>')`** (backed by `scenario_table(table_name, scenario)` — **note: `table_name` first, `scenario` second!**): reads a table or
+  host view as of `<name>` without `ATTACH`. Accepts the host catalog qualifier (rejects
+  foreign catalogs), colon aliases (`a: tbl AT (...)`), pre-`AT` / post-`AT` / column aliases,
+  and `TABLESAMPLE` / `USING SAMPLE`, and respects the active non-`main` schema (`USE db.schema`).
+  When the scenario is already attached on the host, it routes through the attached
+  `ScenarioCatalog` fast path (parallel suppression and index point lookups); otherwise it
+  builds a read-only merged relation (`'main'` falls back to the host table when no scenario is
+  named `'main'`). Does not collide with DuckDB's `AT (VERSION|TIMESTAMP => ...)`.
 - **`COMPARE SCENARIOS (<s1>, <s2>, ...) AS (<select>)`** (backed by `scenario_compare`):
   clones `<select>` per scenario, rewrites non-CTE base table references (preserving CTE scope,
-  joins, subqueries, and qualified column names), and combines the results via `UNION ALL` with
-  a leading `scenario VARCHAR` tag column. Composable with `PIVOT`, CTEs, `ORDER BY`, and
-  `anofox_plot`.
+  joins, subqueries, active non-`main` schema, and qualified column names), and combines the
+  results via `UNION ALL` with a leading `scenario VARCHAR` tag column. Composable with
+  `PIVOT`, CTEs, `ORDER BY`, and `anofox_plot`.
 - **`IN SCENARIO <name> (<select>)`** / **`IN SCENARIO <name> <select>`** (backed by
   `scenario_eval`): evaluates `<select>` against `<name>` without `ATTACH` (and without adding
   a `scenario` column).
+- **Macro caveat:** Tier 3 rewrites table/view references only — it does **not** dispatch
+  scenario-branched macros. Attach the scenario and call `alias.macro(...)` (or `USE SCENARIO alias`).
 
 ### Tier 4 — Ephemeral Inline `WHAT IF`
 
 `WHAT IF (<dml>; ...) SELECT ...` and `WHAT IF (<dml>; ...) COMPARE (<select>)` (backed by
 `scenario_what_if`) rewrite chained `INSERT`, `UPDATE`, and `DELETE` statements into pure
-algebraic CTEs in `bind_replace`:
+algebraic CTEs in `bind_replace` (trailing/repeated `;` accepted; respects active non-`main` schema):
 
 - **Zero metadata writes:** never creates or touches `__anofox_scenario`, so it works over
-  read-only attached databases, views, DuckLake catalogs, and Parquet/file paths (`'file.parquet'`).
+  read-only attached databases, views, DuckLake catalogs, and file paths containing `/` or `\`
+  or ending in `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, or `.xlsx`.
 - **Semantics:** `WHERE` predicates use `COALESCE((<cond>), false)` for SQL-exact `NULL`
-  handling; `DEFAULT` values expand from column definitions; `INSERT ... SELECT` reads the
-  pre-insert state; user `WITH` CTEs inside the query keep their declaration order.
-- **Unsupported DML:** constructs that require persistent storage or multi-row join state
-  (`UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... ON CONFLICT` / `OR REPLACE` / `OR IGNORE`
-  / `BY NAME` / `DEFAULT VALUES`, `MERGE INTO`, `RETURNING`, DML `WITH` CTEs, DDL) fail with
-  `WHAT IF does not support …; use a persistent scenario (CREATE SCENARIO) instead`.
+  handling; `DEFAULT` values expand from column definitions; generated columns are recomputed
+  from updated/inserted values (targeting a generated column directly throws `WHAT IF cannot update generated column` or `WHAT IF cannot insert into generated column`); `INSERT ... SELECT` reads the pre-insert state; user `WITH` CTEs inside the query keep their declaration order.
+- **No constraint enforcement:** because no storage sink executes, `PRIMARY KEY`, `UNIQUE`,
+  `NOT NULL`, `CHECK`, and `FOREIGN KEY` constraints are **not** checked in `WHAT IF`. Use
+  `CREATE SCENARIO` when validating constraints or preparing a merge.
+- **Unsupported DML:** constructs requiring persistent storage or multi-row join state
+  (`UPDATE ... FROM`, `DELETE ... USING`, `UPDATE` tuple assignments `SET (a, b) = ...`, `AT`
+  clauses on DML target tables, `INSERT ... ON CONFLICT` / `OR REPLACE` / `OR IGNORE` /
+  `BY NAME` / `DEFAULT VALUES`, `MERGE INTO`, `TRUNCATE`, `RETURNING`, DML `WITH` CTEs, DDL)
+  fail with `WHAT IF does not support …; use a persistent scenario (CREATE SCENARIO) instead`
+  or `WHAT IF only supports INSERT, UPDATE, and DELETE statements; use a persistent scenario (CREATE SCENARIO) instead`.
+
+### Portable DuckDB 1.5.6+ Backing-Function Example
+
+<!-- doc-snippets: new session -->
+```sql
+CREATE OR REPLACE TABLE api_p_orders (id INTEGER PRIMARY KEY, region VARCHAR, amount DOUBLE);
+INSERT INTO api_p_orders VALUES (1, 'US', 100), (2, 'EU', 80);
+
+CALL scenario_create_attach('api_p_opt', 'US +10%');
+UPDATE api_p_opt.api_p_orders SET amount = amount * 1.1 WHERE region = 'US';
+
+SELECT * FROM scenario_table('api_p_orders', 'api_p_opt') ORDER BY id;
+SELECT * FROM scenario_eval('api_p_opt', $$SELECT sum(amount) AS total FROM api_p_orders$$);
+SELECT * FROM scenario_compare(
+    ['main', 'api_p_opt'],
+    $$SELECT region, sum(amount) AS total FROM api_p_orders GROUP BY region$$
+) ORDER BY region, scenario;
+SELECT * FROM scenario_what_if(
+    $$UPDATE api_p_orders SET amount = amount * 0.9 WHERE region = 'EU'$$,
+    $$SELECT region, sum(amount) AS total FROM api_p_orders GROUP BY region ORDER BY region$$,
+    compare := true
+);
+
+DETACH api_p_opt;
+CALL scenario_drop('api_p_opt', if_exists := true);
+```
 
 ## Function Reference
 
@@ -347,11 +408,11 @@ algebraic CTEs in `bind_replace`:
 | `CALL scenario_create(name, [description], [mode := 'delta'\|'materialized'], [from_scenario := parent], [base := catalog], [key_columns := MAP {'table': ['col', ...]}])` | verb | Register a scenario. `materialized` copies every base table (full isolation); `from_scenario` branches, inheriting the parent's changes; `base` uses another attached catalog's tables as the base (DuckLake bases are pinned to creation time - true snapshot isolation); `key_columns` declares row identity for tables without a PRIMARY KEY (validated up front - unknown or repeated columns are refused, errors name the table as `schema.table` - and recorded in `__anofox_scenario.scenario_tables`). Delta mode is O(1): no delta tables are created until a table's first write. Materialized mode also copies the base's macros; a branch inherits its parent's macros. A branch copies only the parent deltas that exist, plus the parent's declared keys, and may not change an inherited identity; it inherits the parent's base catalog and DuckLake snapshot pin. `from_scenario` and `base` each exclude `mode := 'materialized'`, and each other. Returns `success`. |
 | `CALL scenario_create_attach(name, [description], [mode := 'delta'\|'materialized'], [from_scenario := parent], [base := catalog], [key_columns := MAP {...}], [alias := name])` | verb | Register a scenario and immediately `ATTACH` it in the current session (**autocommit-only**). Accepts the same options as `scenario_create` plus `alias` for the attached catalog handle. If `ATTACH` fails, scenario creation rolls back atomically. |
 | `CALL scenario_drop(name, [if_exists := false])` | verb | Remove the scenario, its delta/materialized tables, its declared keys and its macros. When `if_exists := true` and the scenario does not exist, returns `false` instead of throwing (returns `true` when dropped). Refuses while attached or while branches exist. |
-| `SELECT * FROM scenario_table(table_name, scenario)` | table | Read a base table or view as of `scenario` without `ATTACH` (uses the attached `ScenarioCatalog` fast path when attached, else unattached read-only evaluation; `'main'` falls back to the host table if no scenario is named `'main'`). Backing function for `FROM <table> AT (SCENARIO => ...)`. |
+| `SELECT * FROM scenario_table(table_name, scenario)` | table | Read a base table or view as of `scenario` without `ATTACH` (**note argument order: `table_name` first, `scenario` second** — matching `AT (SCENARIO => ...)`, opposite of `scenario_diff`). Uses the attached `ScenarioCatalog` fast path when attached, else unattached read-only evaluation; `'main'` falls back to the host table if no scenario is named `'main'`. Backing function for `FROM <table> AT (SCENARIO => ...)`. |
 | `SELECT * FROM scenario_compare(scenarios, query_sql)` | table | Evaluate `query_sql` (a single `SELECT`) across each scenario in `scenarios VARCHAR[]` (`'main'` allowed) and `UNION ALL` the results with a leading `scenario VARCHAR` column. Backing function for `COMPARE SCENARIOS (...) AS (...)`. |
 | `SELECT * FROM scenario_eval(scenario, query_sql)` | table | Evaluate `query_sql` against a single `scenario` without `ATTACH`, rewriting non-CTE base table references. Backing function for `IN SCENARIO <name> <select>`. |
 | `SELECT * FROM scenario_what_if(dml_sql, query_sql, [compare := false])` | table | Evaluate `query_sql` over ephemeral `INSERT`/`UPDATE`/`DELETE` statements in `dml_sql` via pure algebraic CTEs without writing to `__anofox_scenario`. Set `compare := true` to return both `'main'` and `'what_if'` rows tagged by `scenario`. Backing function for `WHAT IF (...)`. |
-| `CALL scenario_freeze(name)` / `scenario_unfreeze(name)` | verb | Reject/allow writes through any attached handle (reads keep working). A frozen materialized scenario is a snapshot. Plain SQL cannot flip the flag or edit the frozen data behind the extension's back either: the internal schema is read-only for SQL (see [SQL access to the internal schema](#sql-access-to-the-internal-schema)). |
+| `CALL scenario_freeze(name)` / `scenario_unfreeze(name)` | verb | Reject/allow writes through any attached handle (reads keep working). A frozen materialized scenario is a snapshot. `scenario_unfreeze` refuses a scenario that was already merged back into the base (`was already merged back into the base - its changelog is closed. Create a new scenario instead`). Plain SQL cannot flip the flag or edit the frozen data behind the extension's back either: the internal schema is read-only for SQL (see [SQL access to the internal schema](#sql-access-to-the-internal-schema)). |
 | `SELECT * FROM scenario_list()` | table | `scenario_id, name, mode, frozen, parent, created_at, description, merged_at` (`parent` is the parent scenario's name; `merged_at` is `NULL` until `scenario_merge` absorbs the scenario). |
 | `SELECT * FROM scenario_diff(scenario, table)` | table | Compare to origin (`table` is matched like a scenario table: `main.t` and `t` are the same): `<pk cols>` (native types), `change_type` (`added`/`removed`/`modified`), `column_name`, `old_value`, `new_value`. Streams through the engine. Keyless tables (no PK, no `key_columns`) get a bag diff: every column is the identity, a changed row is `removed` + `added`, and duplicates appear once per copy. |
 | `SELECT * FROM scenario_diff(a, b, table)` | table | Generic diff between two merged relations (`'main'` or any scenario). `old` = side a, `new` = side b. `'main'` is the origin table of the scenario on the other side, in its base catalog: pinned to the scenario's creation snapshot for DuckLake bases, live otherwise. DuckLake-based scenarios are always diffed at their snapshot, so later lake changes never show as scenario changes. |
@@ -359,7 +420,7 @@ algebraic CTEs in `bind_replace`:
 | `SELECT * FROM scenario_diff_macros(scenario)` | table | The scenario's macro changes against its origin: `schema_name, macro_name, macro_type` (`macro` / `table_macro`), `change_type` (`added` / `removed` / `modified`), `old_definition` (the base's definition when the scenario first touched the macro), `new_definition` (NULL when dropped). A merged scenario still lists the changes it applied. |
 | `SELECT * FROM scenario_diff_macros(a, b)` | table | Compare the macros two sides resolve (`'main'` = the host's macros, or any scenario): `old_definition` from side a, `new_definition` from side b. Definitions are compared after re-rendering, so formatting differences are not changes. |
 | `SELECT * FROM scenario_merge_preview(scenario)` | table | Planned merge-back actions: `table_name, key, action, conflict`. Macro changes add one row each with `table_name` NULL (see *Macros*). Streaming; no side effects. Overlay conflicts: an `insert` whose key now exists in base, an `update` whose key vanished. Every scenario additionally flags 3-way *drift* conflicts: the base row of a key the scenario updated or deleted changed since its snapshot - the creation copy (materialized), the pinned lake snapshot (DuckLake), or for delta scenarios the row's pre-image, recorded when the scenario first touched it (keyed tables, #53). Keyless tables list the per-value net plan the merge applies: one row per copy deleted or inserted, `key` = the whole row as text, e.g. `(A, 1)`. For keyless tables of snapshot scenarios (materialized, DuckLake) a `delete` conflicts when the base's number of copies of that row differs from the snapshot's; for keyless tables of delta scenarios (no snapshot) a `delete` conflicts when the base now holds fewer copies of that row than the merge deletes - e.g. the base edited or deleted the row after the scenario updated it. |
-| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name], [snapshot_schema := schema])` | verb | Apply the scenario's delta to the base. `snapshot` additionally creates, after the merge and in the same transaction, a frozen materialized scenario `name` holding the tables and macros of `snapshot_schema` (default: the schemas the scenario changed) - a pinned version; refused up front if the name is taken or invalid, the schema does not exist, and for DuckLake bases. `abort` (default) throws on any conflict; `ours` = scenario wins; `theirs` = base wins. Host bases apply atomically in the caller's transaction; DuckLake bases apply atomically on the lake side in their own transaction (autocommit required). Keyless tables merge as bags: per distinct row (NULL-safe whole-row match) the net delete count `n` removes exactly `n` copies and a net insert count adds that many; on a drifted row of a snapshot scenario (materialized or DuckLake) `theirs` keeps the base's copies and `ours` sets the base to the scenario's count. In a delta scenario a keyless delete whose copies are no longer all in the base is a conflict: `abort` refuses the merge, `theirs` keeps the base's remaining copies of that row, `ours` deletes the copies still there (the missing ones are skipped; nothing is re-added). The scenario's keyless inserts have no identity to conflict on and apply under every policy - so `(x, 1) -> (x, 2)` in the scenario, merged with `ours` or `theirs` after the base changed `(x, 1)` to `(y, 1)`, leaves both `(y, 1)` and `(x, 2)`. Each conflicting row value counts once in `conflicts_resolved`. On a DuckLake base the lake commit is tagged (`commit_extra_info`), so a merge whose host bookkeeping failed can simply be re-run. Macro changes are applied in the same transaction (see *Macros*); `macros_changed` counts the applied macro changes, each conflicting macro counts once in `conflicts_resolved`, and a scenario that only changed macros is not an empty merge. On success the scenario ends `frozen` with `merged_at` set and an empty delta (it keeps its macro definitions), and the function returns one row `tables_changed, rows_applied, conflicts_resolved, macros_changed` (`macros_changed` was added with macro support; positional readers of the first three are unaffected). A scenario with nothing to merge - its merge plan is empty, i.e. `scenario_merge_preview` lists no rows: no delta rows, or keyless changes that net to zero per row - is a no-op: it returns `0, 0, 0, 0`, writes nothing (no lake commit on a DuckLake base), and stays open (not frozen, `merged_at` NULL). A plan whose actions all turn out to change nothing (a delete of a key the base already deleted, conflicts all resolved `theirs`) is still a merge. Refuses while branches exist (a merged branch counts until it is dropped), while the scenario is frozen, and once it has been merged. Merging a branch applies its parent's changes too. Drift (a base edit to a row the scenario touched) is a conflict like the overlay ones, also for delta scenarios (#53; see `scenario_merge_preview`). Tables are applied referenced-first, so new parent rows exist before the children that reference them; an update that keeps the key and every indexed column is applied in place, so rows referencing it stay valid (#54). With a host base, a `ROLLBACK` of the surrounding transaction undoes the merge and leaves the scenario mergeable. |
+| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name], [snapshot_schema := schema])` | verb | Apply the scenario's delta to the base. `snapshot` additionally creates, after the merge and in the same transaction, a frozen materialized scenario `name` holding the tables and macros of `snapshot_schema` (default: the schemas the scenario changed) - a pinned version; refused up front if the name is taken or invalid, the schema does not exist, and for DuckLake bases. `abort` (default) throws on any conflict; `ours` = scenario wins; `theirs` = base wins. Host bases apply atomically in the caller's transaction; DuckLake bases apply atomically on the lake side in their own transaction (autocommit required). Keyless tables merge as bags: per distinct row (NULL-safe whole-row match) the net delete count `n` removes exactly `n` copies and a net insert count adds that many; on a drifted row of a snapshot scenario (materialized or DuckLake) `theirs` keeps the base's copies and `ours` sets the base to the scenario's count. In a delta scenario a keyless delete whose copies are no longer all in the base is a conflict: `abort` refuses the merge, `theirs` keeps the base's remaining copies of that row, `ours` deletes the copies still there (the missing ones are skipped; nothing is re-added). The scenario's keyless inserts have no identity to conflict on and apply under every policy - so `(x, 1) -> (x, 2)` in the scenario, merged with `ours` or `theirs` after the base changed `(x, 1)` to `(y, 1)`, leaves both `(y, 1)` and `(x, 2)`. Each conflicting row value counts once in `conflicts_resolved`. On a DuckLake base the lake commit is tagged (`commit_extra_info`), so a merge whose host bookkeeping failed can simply be re-run. Macro changes are applied in the same transaction (see *Macros*); `macros_changed` counts the applied macro changes, each conflicting macro counts once in `conflicts_resolved`, and a scenario that only changed macros is not an empty merge. On success the scenario ends `frozen` with `merged_at` set and an empty delta (it keeps its macro definitions), and the function returns one row `tables_changed, rows_applied, conflicts_resolved, macros_changed` (`macros_changed` was added with macro support; positional readers of the first three are unaffected). A scenario with nothing to merge - its merge plan is empty, i.e. `scenario_merge_preview` lists no rows: no delta rows, or keyless changes that net to zero per row - is a no-op: it returns `0, 0, 0, 0`, writes nothing (no lake commit on a DuckLake base), and stays open (not frozen, `merged_at` NULL) — except that passing `snapshot := '<name>'` with `snapshot_schema := '<schema>'` (host base) still creates and freezes the snapshot while returning `0, 0, 0, 0` and leaving the scenario open (without `snapshot_schema`, `snapshot` on an empty plan throws `the scenario changed nothing, so there is no schema to snapshot`). A plan whose actions all turn out to change nothing (a delete of a key the base already deleted, conflicts all resolved `theirs`) is still a merge. Refuses while branches exist (a merged branch counts until it is dropped), while the scenario is frozen, and once it has been merged. Merging a branch applies its parent's changes too. Drift (a base edit to a row the scenario touched) is a conflict like the overlay ones, also for delta scenarios (#53; see `scenario_merge_preview`). Tables are applied referenced-first, so new parent rows exist before the children that reference them; an update that keeps the key and every indexed column is applied in place, so rows referencing it stay valid (#54). With a host base, a `ROLLBACK` of the surrounding transaction undoes the merge and leaves the scenario mergeable. |
 | `SELECT * FROM scenario_refresh(name, [key_columns := MAP {...}])` | verb | **Deprecated (#34).** Tables added to the base after `scenario_create` are writable without it, and it no longer creates delta tables. What remains: `key_columns` declares the row identity of keyless tables the scenario does not track yet (no declared key, never written); rejected once a table is tracked, except to replace a declared key whose column was renamed or dropped in the base before the table's first write. For DuckLake bases the table must be in the scenario's snapshot. Returns `refreshed_tables`, the number of keys declared (`0` without `key_columns`). Refuses frozen and materialized scenarios. |
 | `SELECT * FROM scenario_migrate()` | verb | Returns `migrated_scenarios, migrated_snapshots` (both `0` on a database without legacy tables). One-way migration of a legacy v0.1 database (`_scenario_registry`, `_scen_*`, `_snap_*`) into the v2 layout. Archived -> frozen; snapshots -> materialized+frozen; multi-op delta rows folded to net effects; `_scenario_base_rowids` dropped; `_scenario_protocols` preserved. |
 | `ATTACH 'name' AS alias (TYPE scenario [, READ_ONLY])` / `DETACH alias` | SQL | Attach/detach the scenario as a catalog (`alias.t`). `USE alias` (or `USE SCENARIO alias`) resolves unqualified table names to the scenario while host catalog unwrapping keeps `SHOW SCENARIOS`, `DIFF SCENARIO`, `MERGE SCENARIO`, and `scenario_*()` functions working. |
@@ -370,7 +431,8 @@ All state lives in the host database (single-file portability):
 
 ```
 __anofox_scenario.registry              -- scenario_id, name, mode, frozen, parent_id,
-                                        --   base_snapshot_id (v0.3), created_at, merged_at (v0.5), description
+                                        --   base_snapshot_id (currently unused/NULL; DuckLake pins use created_at),
+                                        --   created_at, merged_at, description, base_catalog
 __anofox_scenario.registry_seq          -- id sequence
 __anofox_scenario.scenario_tables       -- (scenario_id, table_name, key_columns VARCHAR[]):
                                         --   declared keys (key_columns :=), created by the

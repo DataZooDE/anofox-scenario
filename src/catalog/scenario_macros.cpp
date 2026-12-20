@@ -567,7 +567,7 @@ unique_ptr<ScenarioRegistryEntry> LookupSide(ClientContext &context, Catalog &ho
 }
 
 ScenarioMacroSet ResolveSide(ClientContext &context, Catalog &host, const Value &value) {
-	if (!value.IsNull() && value.GetValue<string>() == "main") {
+	if (!value.IsNull() && StringUtil::CIEquals(value.GetValue<string>(), "main")) {
 		return ScenarioMacros::ListBaseMacros(context, host);
 	}
 	return ScenarioMacros::Resolve(context, host, *LookupSide(context, host, value));

@@ -194,6 +194,18 @@ extra	added
 norm	modified
 
 query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO MAIN AGAINST s1 MACROS) ORDER BY macro_name;
+----
+extra	added
+norm	modified
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO s1 AGAINST MAIN MACROS) ORDER BY macro_name;
+----
+extra	removed
+norm	modified
+
+query TT
 SELECT macro_name, change_type FROM (DIFF SCENARIO s1 TO s2 MACROS) ORDER BY macro_name;
 ----
 extra	modified

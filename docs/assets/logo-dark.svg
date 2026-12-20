@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 96" role="img" aria-labelledby="title desc">
+  <title id="title">anofox-scenario</title>
+  <desc id="desc">Git-like branching and what-if analysis for DuckDB</desc>
+  <defs>
+    <linearGradient id="foxGradDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF7A45"/>
+      <stop offset="100%" stop-color="#FF4500"/>
+    </linearGradient>
+    <linearGradient id="branchMainDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#5EEAD4"/>
+    </linearGradient>
+    <linearGradient id="badgeBgDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Emblem badge -->
+  <rect x="6" y="8" width="80" height="80" rx="20" fill="url(#badgeBgDark)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Subtle branching tracks behind fox -->
+  <path d="M 18 68 C 28 68, 34 48, 46 48 C 58 48, 66 28, 76 28" fill="none" stroke="url(#branchMainDark)" stroke-width="2.6" stroke-linecap="round" opacity="0.45"/>
+  <path d="M 18 68 L 76 68" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linecap="round" opacity="0.24"/>
+
+  <!-- DataZoo geometric fox emblem -->
+  <g transform="translate(22, 18) scale(1.95)">
+    <path fill="url(#foxGradDark)" fill-rule="evenodd" clip-rule="evenodd" d="M12 22L4 16L3 3L9 9L12 6L15 9L21 3L20 16L12 22ZM8 12H10V14H8V12ZM14 12H16V14H14V12Z"/>
+  </g>
+
+  <!-- Branch nodes (main, optimistic, pessimistic) -->
+  <circle cx="20" cy="70" r="4.2" fill="#E2E8F0" stroke="#0F172A" stroke-width="1.8"/>
+  <circle cx="72" cy="24" r="4.8" fill="#2DD4BF" stroke="#0F172A" stroke-width="1.8"/>
+  <circle cx="72" cy="70" r="4.2" fill="#FBBF24" stroke="#0F172A" stroke-width="1.8"/>
+
+  <!-- Connector accent -->
+  <path d="M 72 28.8 L 72 44 C 72 51, 66 56, 59 58" fill="none" stroke="#2DD4BF" stroke-width="2" stroke-linecap="round" opacity="0.8"/>
+
+  <!-- Wordmark -->
+  <text x="108" y="51" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="38" font-weight="800" letter-spacing="-0.03em" fill="#F8FAFC">anofox<tspan fill="#FF6B2C">-</tspan>scenario</text>
+
+  <!-- Subtitle -->
+  <text x="108" y="75" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="500" letter-spacing="0.01em" fill="#94A3B8">Git-like branching &amp; what-if analysis for DuckDB</text>
+</svg>

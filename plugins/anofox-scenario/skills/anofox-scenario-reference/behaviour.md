@@ -6,7 +6,8 @@ scenario from Python, or sharing one.
 ## Storage
 
 Everything lives in the host database (the session's default database at `scenario_create` /
-`ATTACH` time) under the `__anofox_scenario` schema: the registry, one delta table per
+`ATTACH` time) under the `__anofox_scenario` schema: the registry (incl. `base_catalog`),
+`scenario_tables` (declared keys), `__anofox_scenario.scenario_macros` (macro overlay), one delta table per
 (scenario, table) created by that table's first write, pre-images for delta scenarios, and
 for materialized scenarios a copy per table. That schema is read-only for SQL: `SELECT`
 works, writes and DDL fail with `Cannot modify … with SQL`. For `IMPORT DATABASE` of an
@@ -35,8 +36,8 @@ CALL scenario_create('keyed', key_columns := MAP {'events': ['event_id']});
 **Keyless tables** behave like a bag of rows, as in plain DuckDB: `UPDATE` / `DELETE` /
 `MERGE` act on every matching copy, `scenario_diff` uses all columns as the identity (a
 changed row is `removed` + `added`, duplicates once per copy), and the merge applies net copy
-counts per distinct row. Which base edits such a merge detects: see "Base edits a merge does
-not detect" in the reference skill.
+counts per distinct row. Which base edits such a merge detects: see the keyless drift note in
+[safe-change/recipes.md](../anofox-scenario-safe-change/recipes.md).
 
 ## Constraints
 
@@ -74,8 +75,9 @@ SELECT * FROM ops.orders ORDER BY id;
 Writes in a `READ ONLY` transaction, through a `READ_ONLY` attachment or to a frozen scenario
 fail when the statement executes, even if they would change zero rows. On a read-only host
 (attached `READ_ONLY`, or the instance opened read-only) the changing functions -
-`scenario_create/drop/freeze/unfreeze/merge/refresh/migrate` - fail the same way; `scenario_list`,
-the diffs, `scenario_merge_preview` and `ATTACH ... (TYPE scenario)` still work. A transaction reads its
+`scenario_create/create_attach/drop/freeze/unfreeze/merge/refresh/migrate` - fail the same way; `scenario_list`,
+the diffs (`scenario_diff`, `scenario_diff_summary`, `scenario_diff_macros`), `scenario_merge_preview`,
+`scenario_table`, `scenario_compare`, `scenario_eval`, `scenario_what_if` and `ATTACH ... (TYPE scenario)` still work. A transaction reads its
 own snapshot of a scenario; two transactions changing the same keys get DuckDB's write-write
 conflict; two transactions making the *first* write to the same scenario table at once: the
 second gets a retryable `TransactionException`.
@@ -128,11 +130,59 @@ table names to refer to the real base tables again.
   relation (or rewritten host view).
 - **Ephemeral `WHAT IF` (`scenario_what_if`):** `INSERT`, `UPDATE`, and `DELETE` statements
   rewrite at bind time into pure algebraic CTEs with `COALESCE(..., false)` NULL-safe
-  predicates and zero writes to `__anofox_scenario`, so they work over read-only hosts,
-  views, DuckLake, and Parquet files (`'prices.parquet'`). Constructs requiring persistent
-  storage or multi-table joins (`UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... ON CONFLICT`
-  / `OR REPLACE` / `OR IGNORE` / `BY NAME` / `DEFAULT VALUES`, `MERGE INTO`, `RETURNING`, DML
-  `WITH` CTEs, DDL) fail with `; use a persistent scenario (CREATE SCENARIO) instead`.
+  predicates, generated-column recomputation, and zero writes to `__anofox_scenario`, so they
+  work over read-only hosts, views, DuckLake, and Parquet/CSV/JSON/XLSX files. **Constraints
+  (`PK`/`UNIQUE`/`NOT NULL`/`CHECK`/`FK`) are NOT enforced.** Constructs requiring persistent
+  storage or multi-table joins (`UPDATE ... FROM`, `DELETE ... USING`, tuple `SET`, `AT` on DML
+  target, `INSERT ... ON CONFLICT` / `OR REPLACE` / `OR IGNORE` / `BY NAME` / `DEFAULT VALUES`,
+  `MERGE INTO`, `TRUNCATE`, `RETURNING`, DML `WITH` CTEs, DDL) fail with
+  `; use a persistent scenario (CREATE SCENARIO) instead`.
+
+### Portable functions (DuckDB 1.5.6 & 2.0.1)
+
+<!-- doc-snippets: new session -->
+```sql
+CREATE OR REPLACE TABLE ref_p_items (id INTEGER PRIMARY KEY, grp VARCHAR, qty INTEGER);
+INSERT INTO ref_p_items VALUES (1, 'A', 10), (2, 'B', 20);
+
+CALL scenario_create_attach('ref_p_opt', 'portable demo');
+UPDATE ref_p_opt.ref_p_items SET qty = 15 WHERE id = 1;
+
+-- scenario_table takes table_name FIRST, scenario SECOND
+SELECT * FROM scenario_table('ref_p_items', 'ref_p_opt') ORDER BY id;
+SELECT * FROM scenario_eval('ref_p_opt', $$SELECT sum(qty) AS total FROM ref_p_items$$);
+SELECT * FROM scenario_compare(
+    ['main', 'ref_p_opt'],
+    $$SELECT grp, sum(qty) AS total FROM ref_p_items GROUP BY grp$$
+) ORDER BY grp, scenario;
+SELECT * FROM scenario_what_if(
+    $$UPDATE ref_p_items SET qty = 25 WHERE id = 2$$,
+    $$SELECT id, qty FROM ref_p_items ORDER BY id$$,
+    compare := true
+);
+
+DETACH ref_p_opt;
+CALL scenario_drop('ref_p_opt', if_exists := true);
+```
+
+```sql
+-- fails: CREATE SCENARIO ... ATTACH requires autocommit
+BEGIN;
+CALL scenario_create_attach('ref_p_bad');
+```
+
+<!-- doc-snippets: new session -->
+```sql
+CREATE OR REPLACE TABLE ref_p_wi (id INTEGER PRIMARY KEY, v INTEGER);
+```
+
+```sql
+-- fails: WHAT IF does not support MERGE INTO
+SELECT * FROM scenario_what_if(
+    $$MERGE INTO ref_p_wi t USING (SELECT 1 AS id, 2 AS v) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v$$,
+    $$SELECT * FROM ref_p_wi$$
+);
+```
 
 ## Which scenarios changed what
 
@@ -212,3 +262,20 @@ ALTER TABLE prices DROP COLUMN currency;
 | `Invalid scenario mode` | `mode :=` other than `'delta'` / `'materialized'` | use one of those |
 | `Branching (from_scenario) and mode := 'materialized' cannot be combined` / `cannot be combined with materialized mode or branching` | `mode := 'materialized'` with `from_scenario` or `base :=` | drop `mode`; a branch is a delta over its parent, a DuckLake base is pinned already |
 | `Cannot branch from scenario '…': not found` | `from_scenario` names a missing scenario | check `scenario_list()` |
+| `Scenario '…' not found in database '…'` (ATTACH) | not in the session's default database | create it, or `USE` the host database |
+| `Scenario '…' already exists` | name taken | pick another name, or drop the old one *(ask first)* |
+| `Invalid scenario name` / `exceeds the maximum length of 63 characters` | invalid characters or > 63 chars | `[A-Za-z_][A-Za-z0-9_]*`, <= 63 chars |
+| `Macro Function with name "…" already exists in scenario '…'` | `CREATE MACRO` over existing macro | use `CREATE OR REPLACE MACRO` |
+| `Cannot merge scenario '…': snapshot_schema '…' does not exist` / `snapshot scenario '…' already exists` | bad snapshot target | pick an existing schema / unused snapshot name |
+| `Cannot merge scenario '…': … (macro conflict: '…' …)` | base macro changed since first touch | `DIFF SCENARIO ... MACROS`, then `on_conflict` *(ask first)* |
+| `… macros branch only in scenarios over the host …` | macro DDL in a DuckLake scenario | draft the macro in a host-base scenario |
+| `Scenario '…' cannot use table '…'` | base table changed without extension loaded | gained col: `DETACH` + `ATTACH` (autocommit); else restore or drop |
+| `the key exists in the base table` / `the key was already inserted or modified in this scenario` | `INSERT` of duplicate key | `UPDATE`, `ON CONFLICT`, or delete first |
+| `UNIQUE constraint on scenario table` / `NOT NULL constraint failed` / `CHECK constraint failed` | merged row breaks base constraint | fix the values |
+| `There are no UNIQUE/PRIMARY KEY constraints that refer to this table` | `ON CONFLICT` on keyless table | use `MERGE INTO`, or add PK on base |
+| `CREATE SCENARIO cannot specify both FROM and OVER` | mixed `FROM` and `OVER` | use one or the other |
+| `Duplicate table '…' in key specification` | repeated table in `WITH KEYS` | list each table once |
+| `Table reference … cannot have two aliases` | both pre-`AT` and post-`AT` alias | keep one alias |
+| `query_sql must be a single SELECT statement` | non-`SELECT` or multi-statement query | pass a single `SELECT` |
+| `Cannot change configuration option` | `SET` after `SET lock_configuration = true` | set telemetry/options before locking |
+| `DELETE ... RETURNING on scenarios over non-DuckDB bases` / `RETURNING on MERGE INTO scenarios over non-DuckDB bases` | foreign-base `RETURNING` limit | `SELECT` affected rows before deleting/merging |

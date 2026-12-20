@@ -170,7 +170,8 @@ unique_ptr<FunctionData> LifecycleBind(TableFunctionBindInput &input, vector<Log
 	}
 	if (!result->base_catalog.empty() && (result->mode == "materialized" || !result->from_scenario.empty())) {
 		throw NotImplementedException(
-		    "base := '<catalog>' cannot be combined with materialized mode or branching yet (planned)");
+		    "base := '<catalog>' cannot be combined with materialized mode or branching: a branch inherits its "
+		    "parent's base catalog, and a DuckLake base is already snapshot-pinned");
 	}
 	if (!result->from_scenario.empty() && result->mode == "materialized") {
 		throw InvalidInputException(
@@ -890,7 +891,7 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		                                           DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, ScenarioListBind),
 		                                           ScenarioListInit));
 		info.descriptions.push_back(ScenarioDoc(
-		    "List every registered scenario as (scenario_id, name, mode, frozen, parent, created_at, description).",
+		    "List every registered scenario as (scenario_id, name, mode, frozen, parent, created_at, description, merged_at).",
 		    {"SELECT * FROM scenario_list();"}));
 		loader.RegisterFunction(std::move(info));
 	}

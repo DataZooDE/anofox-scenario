@@ -2,78 +2,112 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-    <img alt="anofox-scenario" src="docs/assets/logo-light.svg" height="80">
+    <img alt="anofox-scenario — Git-like branching and what-if analysis for DuckDB" src="docs/assets/logo-light.svg" width="450" height="90">
   </picture>
 </p>
 
-<h3 align="center">Git-Like Branching for DuckDB</h3>
+<h3 align="center">Git-Like Branching &amp; What-If Analysis for DuckDB</h3>
 
 <p align="center">
   <a href="https://github.com/DataZooDE/anofox-scenario/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-scenario/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSL_1.1-blue.svg" alt="License"></a>
-  <img src="https://img.shields.io/badge/DuckDB-v1.5.5%2B%20%7C%202.0-green.svg" alt="DuckDB Compatibility">
+  <img src="https://img.shields.io/badge/DuckDB-v2.0.1%20%7C%20v1.5.6-green.svg" alt="DuckDB Compatibility">
   <a href="#-claude-code-skills-ai-pair-programming"><img src="https://img.shields.io/badge/Claude_Code-AI_skills_plugin-8A2BE2.svg" alt="Claude Code AI skills plugin"></a>
 </p>
 
 ---
 
-**anofox-scenario** gives you Git-like branches over your DuckDB tables. Change data in a
-branch, see exactly what changed, then keep it or throw it away — without ever copying the
-table or touching the original.
+**anofox-scenario** gives you Git-like branches, multi-scenario KPI comparisons, dry-run
+validation, frozen audit snapshots, and ephemeral `WHAT IF` queries directly inside DuckDB.
+Change data in a branch, inspect the exact diff, then merge it back or throw it away — without
+copying your tables or touching the original.
 
 ```sql
 INSTALL anofox_scenario FROM community;
 LOAD anofox_scenario;
+SET active_grammar_extensions = ['scenario'];   -- DuckDB 2.0+ first-class scenario SQL
 
--- Given any existing table, e.g. forecast(id, region, qty).
--- Branch it. Nothing below modifies the real `forecast` table.
-CALL scenario_create('optimistic', 'demand +10%');
-ATTACH 'optimistic' AS opt (TYPE scenario);
+-- Self-contained example: nothing below modifies the real `demand` table.
+CREATE OR REPLACE TABLE demand (id INTEGER PRIMARY KEY, region VARCHAR, qty DOUBLE);
+INSERT INTO demand VALUES (1, 'US', 100), (2, 'US', 120), (3, 'EU', 80), (4, 'EU', 90);
 
-UPDATE opt.forecast SET qty = qty * 1.1 WHERE region = 'US';
+-- 1. Zero-write inline WHAT IF (no scenario created!)
+WHAT IF (UPDATE demand SET qty = qty * 0.9 WHERE region = 'EU')
+COMPARE (SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region ORDER BY region);
 
-SELECT * FROM opt.forecast;                          -- the what-if world
-SELECT * FROM forecast;                              -- the real world, untouched
-SELECT * FROM scenario_diff('optimistic', 'forecast');  -- exactly what differs
+-- 2. Persistent branch, edit, compare side by side, and diff
+CREATE SCENARIO optimistic COMMENT 'US demand +10%' ATTACH;
+UPDATE optimistic.demand SET qty = qty * 1.1 WHERE region = 'US';
+
+PIVOT (
+    COMPARE SCENARIOS (main, optimistic) AS (
+        SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region
+    )
+) ON scenario USING first(total_qty) GROUP BY region ORDER BY region;
+
+DIFF SCENARIO optimistic ON demand;
 ```
 
-That's the whole idea. Only the rows you actually change are stored, so a scenario over a
-100-million-row table costs you the rows you touched — not a copy.
+Only the rows you actually change are stored, so a scenario over a 100-million-row table costs
+you the rows you touched — not a copy.
 
-> **🤖 Built for AI pair-programming.** anofox-scenario ships an installable
-> **[Claude Code plugin](#-claude-code-skills-ai-pair-programming)** whose skills follow the
-> ways people use scenarios — what-if planning, dry-running a change before merging it,
-> freezing an approved plan — so your assistant writes correct branching, diff and merge SQL
-> from a plain-English request. Install with
-> `/plugin marketplace add DataZooDE/anofox-scenario` → `/plugin install anofox-scenario@anofox-scenario`.
+> **DuckDB 1.5.6?** The PEG syntax above requires DuckDB 2.0+ (and is **off by default** until
+> you run `SET active_grammar_extensions = ['scenario'];`). On DuckDB 1.5.6 — or in parameterized
+> apps — use the identical portable table functions (`scenario_create_attach`, `scenario_table`,
+> `scenario_compare`, `scenario_eval`, `scenario_what_if`). See [§5, the DuckDB 1.5.6 Portable Surface](#5-duckdb-156-portable-surface).
 
-### Is this for you?
+> **Built for AI pair-programming.** Install the bundled
+> **[Claude Code plugin](#-claude-code-skills-ai-pair-programming)** so your assistant writes
+> correct branching, `WHAT IF`, `COMPARE SCENARIOS`, diff, macro, and merge SQL from plain
+> English: `/plugin marketplace add DataZooDE/anofox-scenario` → `/plugin install anofox-scenario@anofox-scenario`.
 
-**A good fit if** you want to model what-ifs on data that fits on one machine, test a change
-before applying it, keep several named variants of a dataset side by side, or hand someone a
-single file containing both a baseline and the alternatives. Typical uses:
+---
 
-- **S&OP and demand planning** — model demand shifts, supply disruptions, or price changes
-- **Budget planning** — keep optimistic, pessimistic, and baseline variants side by side
-- **Data validation** — try an ETL or migration change in a branch before applying it for real
-- **Audit trails** — freeze an approved plan as a point-in-time record you can diff against later
+## Contents
 
-**Not a fit if** you need multiple people writing to the same scenario concurrently, you're
-working at data-lake scale across a cluster, or you need to change the *schema* inside a
-branch — DDL in scenarios is rejected by design. The one exception is macros: `CREATE [OR
-REPLACE] MACRO` and `DROP MACRO` branch like rows, so a SQL mapping can be drafted, dry-run,
-reviewed and merged like data.
+- [Is This for You?](#is-this-for-you)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Core Concepts](#core-concepts)
+- [Multi-Language Support (Python)](#multi-language-support-python)
+- [Documentation & Runnable Examples](#documentation--runnable-examples)
+- [API Reference Summary](#api-reference-summary)
+- [Claude Code Skills (AI pair-programming)](#-claude-code-skills-ai-pair-programming)
+- [Development](#development)
+- [Limitations](#limitations)
+- [Feedback & Telemetry](#feedback--telemetry)
+- [License](#license)
+- [Related Projects](#related-projects)
+
+---
+
+### Is This for You?
+
+**A good fit if** you want to:
+
+- **S&OP and demand planning** — branch demand shifts, promotions, or supply disruptions and compare KPIs with `COMPARE SCENARIOS`
+- **Quick counterfactuals** — run zero-write `WHAT IF` queries over tables, views, Parquet/CSV/JSON files, or `READ_ONLY` databases
+- **Budget planning** — keep baseline, optimistic, and pessimistic variants side by side inside one `.duckdb` file
+- **Safe ETL & repricing dry runs** — validate `UPDATE`/`DELETE`/`MERGE INTO` against real constraints before merging back
+- **Audit trails & pinned mappings** — freeze materialized baselines, pin DuckLake snapshots, and version SQL mapping macros with schema-scoped snapshots
+
+**Not a fit if** you need multiple people writing to the same scenario concurrently, cluster-scale
+distributed writes, table DDL inside a branch (table schema changes are rejected by design;
+`CREATE [OR REPLACE] MACRO` / `DROP MACRO` are the intentional exception), or constraint-checked
+edits inside ephemeral `WHAT IF` (which compiles to pure CTEs and skips PK/UNIQUE/CHECK/FK —
+use `CREATE SCENARIO` instead).
 
 ---
 
 ## Installation
 
-Requires DuckDB v1.5.5 or later; builds are published for DuckDB v2.0.1 and v1.5.6 from the same
-source (see [docs/UPDATING.md](docs/UPDATING.md)).
+Requires DuckDB **v1.5.6+** (source-compatible with v1.5.5+). Builds are published for
+**v2.0.1** and **v1.5.6** from the same source tree (see [docs/UPDATING.md](docs/UPDATING.md)).
 
 ```sql
 INSTALL anofox_scenario FROM community;
 LOAD anofox_scenario;
+SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'anofox_scenario';
 ```
 
 <details>
@@ -88,6 +122,7 @@ make test
 
 The extension is built at
 `build/release/extension/anofox_scenario/anofox_scenario.duckdb_extension`.
+On DuckDB 2.0, launch the shell with `-unsigned` before loading a local build.
 
 </details>
 
@@ -95,40 +130,32 @@ The extension is built at
 
 ## Quick Start
 
-### 1. Create a Scenario
+Enable the composable DuckDB 2.0 grammar (or `SET current_dialect = 'scenario';` for the
+exclusive dialect slot):
 
+<!-- doc-snippets: new session -->
 ```sql
-LOAD anofox_scenario;
-
-CREATE TABLE products (id INTEGER PRIMARY KEY, name VARCHAR, price DECIMAL(10,2));
-INSERT INTO products VALUES (1, 'Widget', 9.99), (2, 'Gadget', 24.50);
-
--- Register a scenario for what-if analysis
-CALL scenario_create('price_increase', 'Analyzing 10% price increase impact');
+SET active_grammar_extensions = ['scenario'];
 ```
 
-### 2. Make Modifications
-
-A scenario is an **attached catalog** — you edit it with ordinary SQL, and the base
-table is never written to.
+### 1. Create, Edit & Inspect a Scenario
 
 ```sql
-ATTACH 'price_increase' AS pi (TYPE scenario);
+CREATE OR REPLACE TABLE products (id INTEGER PRIMARY KEY, name VARCHAR, price DECIMAL(10,2));
+INSERT INTO products VALUES (1, 'Widget', 9.99), (2, 'Gadget', 24.50);
+
+-- Register AND attach in one autocommit step (use CREATE SCENARIO + ATTACH inside BEGIN...COMMIT)
+CREATE SCENARIO price_increase COMMENT 'Analyzing 10% price increase' ATTACH AS pi;
 
 UPDATE pi.products SET price = price * 1.1 WHERE id = 1;
 INSERT INTO pi.products VALUES (3, 'Doohickey', 5.00);
 DELETE FROM pi.products WHERE id = 2;
-```
 
-```sql
-SELECT count(*) FROM products;     -- 2, base untouched
-SELECT count(*) FROM pi.products;  -- 2, merged view (1 updated, 1 added, 1 removed)
-```
-
-### 3. Compare Changes
-
-```sql
-SELECT * FROM scenario_diff('price_increase', 'products');
+-- Base is untouched; AT (SCENARIO => ...) takes the scenario name (not the attach alias)
+SELECT count(*) FROM products;                                    -- 2
+SELECT count(*) FROM products AT (SCENARIO => 'price_increase');  -- 2 (zero-ATTACH read!)
+DIFF SCENARIO price_increase;                                     -- per-table summary
+DIFF SCENARIO price_increase ON products;                         -- column-level diff
 ```
 
 | id | change_type | column_name | old_value | new_value |
@@ -137,88 +164,90 @@ SELECT * FROM scenario_diff('price_increase', 'products');
 | 2  | removed     | NULL        | NULL      | NULL      |
 | 3  | added       | NULL        | NULL      | NULL      |
 
-```sql
--- Per-table rollup
-SELECT * FROM scenario_diff_summary('price_increase');
-
--- Diff any two sides, not just against the base
-SELECT * FROM scenario_diff('main', 'price_increase', 'products');
-```
-
-### 4. Branch and Freeze
+### 2. Branch & Freeze
 
 ```sql
--- Branch off an existing scenario, inheriting its changes
-CALL scenario_create('price_increase_eu', from_scenario := 'price_increase');
-
--- Full copy instead of a delta: immune to later base changes
-CALL scenario_create('q2_approved', mode := 'materialized');
-
--- Reject further writes through the scenario; reads keep working. A frozen
--- materialized scenario is a point-in-time snapshot.
-CALL scenario_freeze('q2_approved');
+CREATE SCENARIO price_increase_eu FROM price_increase;
+CREATE MATERIALIZED SCENARIO q2_approved COMMENT 'Board sign-off';
+FREEZE SCENARIO q2_approved;
 ```
 
-### 5. Merge Back
+### 3. Preview, Merge Back & Clean Up
 
 ```sql
--- Inspect the planned actions and any conflicts first (no side effects)
-SELECT * FROM scenario_merge_preview('price_increase');
+-- Inspect planned actions & 3-way drift conflicts first (no side effects)
+PREVIEW MERGE SCENARIO price_increase;
+
+-- Drop child branch before merging or dropping its parent
+DROP SCENARIO price_increase_eu;
+
+-- Apply changes atomically (ABORT | OURS | THEIRS)
+MERGE SCENARIO price_increase ON CONFLICT ABORT;
+
+DETACH SCENARIO pi;
+DROP SCENARIO IF EXISTS price_increase;
 ```
 
-| table_name | key | action | conflict |
-|------------|-----|--------|----------|
-| products   | 1   | update | false    |
-| products   | 3   | insert | false    |
-| products   | 2   | delete | false    |
+A successful merge returns `(tables_changed, rows_applied, conflicts_resolved, macros_changed)`,
+freezes the scenario, sets `merged_at`, and empties its row delta (keeping its macro overlay).
 
-```sql
--- Merge refuses while branches exist, so drop the child from step 4 first
-CALL scenario_drop('price_increase_eu');
+### 4. Branch SQL Macros
 
--- Apply the scenario's changes to the base table
-SELECT * FROM scenario_merge('price_increase', on_conflict := 'abort');
-```
-
-On success the scenario ends up frozen with an empty delta. Use `on_conflict := 'ours'` to let
-the scenario win or `'theirs'` to let the base win, instead of aborting.
-
-A base edit to a row the scenario also changed, made after the scenario's change, is reported
-as a conflict too: the scenario remembers each base row as it was when it first touched it.
-
-```sql
-DETACH pi;  -- handle gone, scenario data persists
-```
-
-### 6. Branch Macros
-
-Macros branch like rows: draft a new version of a mapping macro in a scenario, dry-run it on
-the scenario's rows, review the definition diff, merge it. Every other DDL stays rejected.
+Draft a new version of a mapping macro alongside its code table, dry-run both together, diff
+the definition, and merge atomically:
 
 <!-- doc-snippets: new session -->
 ```sql
-CREATE TABLE codes (src VARCHAR PRIMARY KEY, tgt VARCHAR);
+SET active_grammar_extensions = ['scenario'];
+
+CREATE OR REPLACE TABLE codes (src VARCHAR PRIMARY KEY, tgt VARCHAR);
 INSERT INTO codes VALUES ('AG', 'SP'), ('WE', 'SH');
 CREATE MACRO map_code(c) AS (SELECT tgt FROM codes WHERE src = c);
 
-CALL scenario_create('mapping_v2', 'map RE, ignore case');
-ATTACH 'mapping_v2' AS v2 (TYPE scenario);
+CREATE SCENARIO mapping_v2 COMMENT 'map RE, ignore case' ATTACH AS v2;
 INSERT INTO v2.codes VALUES ('RE', 'BP');
 CREATE OR REPLACE MACRO v2.map_code(c) AS (SELECT tgt FROM codes WHERE src = upper(c));
 
-SELECT v2.map_code('re');   -- 'BP': the scenario's macro over the scenario's rows
-SELECT map_code('re');      -- NULL: the base is untouched
-
-SELECT macro_name, change_type FROM scenario_diff_macros('mapping_v2');
-SELECT * FROM scenario_merge('mapping_v2');   -- rows and macro, one transaction
+SELECT v2.map_code('re') AS dry_run, map_code('re') AS live_base;  -- 'BP', NULL
+DIFF SCENARIO mapping_v2 MACROS;
+MERGE SCENARIO mapping_v2;
 ```
 
-To pin a version for the runs that use it, keep the mapping in a schema of its own and merge
-with `snapshot := 'mapping_v2_pinned', snapshot_schema := 'mapping'`: that schema's tables and
-macros, right after the merge, are frozen as a materialized scenario that runs attach
-read-only, so later merges never change a run in flight. See
-[Macros in the API reference](docs/API_REFERENCE.md) and the
-[design note](docs/design/scenario-macros.md).
+To pin a mapping version for long-running jobs, keep it in a dedicated schema and run
+`MERGE SCENARIO mapping_v2 SNAPSHOT mapping_v2_pinned SCHEMA mapping`. See
+[05 Snapshots, Macros & Audit](docs/guide/05-snapshots-macros-and-audit.md) and the
+[design record](docs/design/scenario-macros.md).
+
+### 5. DuckDB 1.5.6 Portable Surface
+
+Every scenario operation in Tiers 1–4 has a portable backing table function that works
+identically on **DuckDB 1.5.6 and 2.0.1** (plain `ATTACH`/`DETACH` and `PIVOT` are stock DuckDB
+and work on both):
+
+<!-- doc-snippets: new session -->
+```sql
+CREATE OR REPLACE TABLE p_demand (id INTEGER PRIMARY KEY, region VARCHAR, qty DOUBLE);
+INSERT INTO p_demand VALUES (1, 'US', 100), (2, 'EU', 80);
+
+SELECT * FROM scenario_what_if(
+    $$UPDATE p_demand SET qty = qty * 0.9 WHERE region = 'EU'$$,
+    $$SELECT region, sum(qty) AS total_qty FROM p_demand GROUP BY region ORDER BY region$$,
+    compare := true
+);
+
+CALL scenario_create_attach('p_opt', 'US +10%');
+UPDATE p_opt.p_demand SET qty = qty * 1.1 WHERE region = 'US';
+
+SELECT * FROM scenario_table('p_demand', 'p_opt') ORDER BY id;
+SELECT * FROM scenario_compare(
+    ['main', 'p_opt'],
+    $$SELECT region, sum(qty) AS total_qty FROM p_demand GROUP BY region$$
+) ORDER BY region, scenario;
+SELECT * FROM scenario_eval('p_opt', $$SELECT sum(qty) AS total_qty FROM p_demand$$);
+
+DETACH p_opt;
+CALL scenario_drop('p_opt', if_exists := true);
+```
 
 ---
 
@@ -226,148 +255,135 @@ read-only, so later merges never change a run in flight. See
 
 ### Delta-Main Architecture
 
-anofox-scenario uses the **Delta-Main pattern** for efficient copy-on-write storage:
+`anofox-scenario` stores only modifications per `(scenario, table)` in `__anofox_scenario` and
+merges them on read. Plain `SELECT * FROM products` **always reads the untouched base table**;
+only scenario-scoped reads merge the delta:
 
-```
-┌─────────────────────────────────────────────────┐
-│                   User Query                    │
-│         SELECT * FROM products                  │
-└─────────────────────────────────────────────────┘
+```text
+   SELECT * FROM opt.products
+   SELECT * FROM products AT (SCENARIO => 'opt')
+   IN SCENARIO opt SELECT * FROM products
                         │
                         ▼
-┌─────────────────────────────────────────────────┐
-│              Merge-on-Read View                 │
-│    Combines base data + scenario deltas         │
-└─────────────────────────────────────────────────┘
-         │                           │
-         ▼                           ▼
-┌─────────────────┐       ┌─────────────────────┐
-│   Base Table    │       │    Delta Table      │
-│   (Immutable)   │       │   (Modifications)   │
-│   main.products │       │ s1_delta_products   │
-└─────────────────┘       └─────────────────────┘
+            ┌───────────────────────┐
+            │  Merge-on-Read Scan   │
+            │ (delta first + mask)  │
+            └───────────────────────┘
+               │                 │
+               ▼                 ▼
+     ┌───────────────────┐  ┌──────────────────────────┐
+     │   Base Table      │  │   Delta Table (changes)  │
+     │   (untouched)     │  │   __anofox_scenario      │
+     │   main.products   │  │   .s1_delta_products     │
+     └───────────────────┘  └──────────────────────────┘
 ```
 
-Delta tables live in the host database under the internal `__anofox_scenario` schema, named
-`s<scenario_id>_delta_<table>`. Because everything is inside the host database, a `.duckdb` file
-carries its scenarios with it — copy the file and the branches come along. With the extension
-loaded, that schema is read-only for SQL: only the scenario functions and attached scenarios
-change it, so a frozen scenario cannot be unfrozen or edited with a plain `UPDATE` (restores and
-repairs use the `anofox_scenario_allow_internal_writes` setting, see the
-[API reference](docs/API_REFERENCE.md#sql-access-to-the-internal-schema)).
+Because everything lives inside the host `.duckdb` file, copying the file copies every scenario
+and snapshot with it. With the extension loaded, `__anofox_scenario` is read-only for plain SQL
+(`UPDATE`/`DELETE`/`DROP` fail with a permission error; restores use
+`anofox_scenario_allow_internal_writes`).
 
-**Benefits:**
-- **Cheap scenario creation** — delta mode writes one registry row, whatever the size of the schema; a table's delta is created by its first write
-- **Storage proportional to changes** — only deltas stored
-- **Full analytical performance** — DuckDB columnar scans on unchanged data
+### Choosing a Scenario Mode
 
-### Choosing a scenario mode
+| Mode | How to start | Base changes after creation… | Storage cost | Constraints? |
+|---|---|---|---|---|
+| **Ephemeral `WHAT IF`** | `WHAT IF (...) SELECT ...` | Live at query time | Zero (pure CTEs) | Not enforced |
+| **Delta** *(default)* | `CREATE SCENARIO s` | Show through on untouched rows; pre-images detect drift on touched keyed rows | Metadata + changed rows (lazy deltas) | Enforced |
+| **Materialized** | `CREATE MATERIALIZED SCENARIO s` | Completely invisible (isolated copy) | Full copy of host base tables | Enforced |
+| **DuckLake snapshot** | `CREATE SCENARIO s OVER lake` | Completely invisible (pinned to `created_at`) | Metadata + changed rows | Enforced |
 
-This is the one real decision at `scenario_create`, and it comes down to whether the scenario
-should notice later changes to the base table.
+See [02 Choosing Your Mode](docs/guide/02-choosing-your-mode.md) for the "Delta vs Materialized"
+and "Keyless vs `WITH KEYS`" walkthroughs.
 
-| Mode | Create with | Base changes after creation… | Cost |
-|------|-------------|------------------------------|------|
-| **Delta** (default) | `scenario_create('s')` | …show through, except on rows the scenario already touched | Metadata only |
-| **Materialized** | `mode := 'materialized'` | …are invisible; the scenario is fully isolated | Copies every base table |
-| **DuckLake snapshot** | `base := '<attached lake>'` | …are invisible; reads pinned to creation time | No copy |
+---
 
-Use the default for a short-lived what-if against a stable base. Use `materialized` when the
-scenario must stay reproducible even while the base keeps moving — for example an approved plan
-you'll be audited on later.
+## Multi-Language Support (Python)
 
-### Scenario Lifecycle
+Scenarios persist in the `.duckdb` file; `ATTACH` and `SET active_grammar_extensions` are
+per-connection:
 
-```
-scenario_create()                      Register a scenario
-        │
-        ├── ATTACH (TYPE scenario)     Read/write it with ordinary SQL
-        │
-        ├── scenario_create(           Branch a child scenario
-        │       from_scenario := ...)
-        │
-        ├── scenario_diff()            Diff against baseline or another scenario
-        │
-        ├── scenario_freeze()          Reject writes (a point-in-time snapshot when materialized)
-        │
-        ├── scenario_merge()           Apply changes back to the base
-        │
-        └── scenario_drop()            Clean up when done
+```python
+import duckdb
+
+con = duckdb.connect("planning.duckdb")
+con.execute("LOAD anofox_scenario;")
+con.execute("SET active_grammar_extensions = ['scenario'];")
+
+df = con.execute("""
+    COMPARE SCENARIOS (main, optimistic, pessimistic) AS (
+        SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region
+    )
+""").df()
+
+# DuckDB 1.5.6 portable equivalent (omit SET active_grammar_extensions):
+df_156 = con.execute("""
+    SELECT * FROM scenario_compare(
+        ['main', 'optimistic', 'pessimistic'],
+        $$SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region$$
+    )
+""").df()
 ```
 
 ---
 
-## API Reference
+## Documentation & Runnable Examples
 
-### Reading and Writing
+Documentation is structured as **two interlinked streams** — jump straight to the hub at
+[`docs/README.md`](docs/README.md):
 
-| Statement | Description |
-|-----------|-------------|
-| `ATTACH 'name' AS alias (TYPE scenario)` | Expose the scenario as a catalog — this is the entire read/write UX |
-| `SELECT / INSERT / UPDATE / DELETE / TRUNCATE` on `alias.<table>` | Ordinary SQL; reads merge base + delta, writes go to the delta |
-| `DETACH alias` | Drop the handle; scenario data persists |
+| Stream | Document | What's inside |
+|---|---|---|
+| **Stream 1 · User Guides** | [01 Getting Started](docs/guide/01-getting-started.md) | 5-min onboarding, 2.0 vs 1.5.6, 4-step ladder |
+| **Stream 1 · User Guides** | [02 Choosing Your Mode](docs/guide/02-choosing-your-mode.md) | Mode matrix, `WITH KEYS` vs keyless, `ATTACH` vs `AT`/`COMPARE` |
+| **Stream 1 · User Guides** | [03 What-If & Comparison](docs/guide/03-what-if-and-comparison.md) | S&OP variants, `COMPARE SCENARIOS`, `AT`, inline `WHAT IF` |
+| **Stream 1 · User Guides** | [04 Safe Changes & Merge](docs/guide/04-safe-changes-and-merge.md) | Dry runs, `DIFF`, `PREVIEW MERGE`, 3-way drift, `ROLLBACK`, undo |
+| **Stream 1 · User Guides** | [05 Snapshots, Macros & Audit](docs/guide/05-snapshots-macros-and-audit.md) | Frozen baselines, DuckLake pins, audit logs, macro version pinning |
+| **Stream 1 · User Guides** | [06 Tips, Pitfalls & Recipes](docs/guide/06-tips-pitfalls-and-recipes.md) | Top 12 golden rules, Python, backup/restore, settings, error cheat sheet |
+| **Stream 1 · Reference** | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Complete 4-tier syntax, all 17 functions, all 4 settings, internal layout, limits |
+| **Stream 2 · Architecture** | [docs/architecture/](docs/architecture/README.md) | 8 chapters with 6 Mermaid diagrams, Source Map, Glossary ([compat index](docs/spec/architecture.md)) |
+| **Stream 2 · Design / Ops** | [scenario-macros.md](docs/design/scenario-macros.md) · [UPDATING.md](docs/UPDATING.md) | Macro design record & DuckDB 1.5.6 / 2.0 bump guide |
+| **Runnable Examples** | [examples/](examples/README.md) | 9 self-contained `.sql` scripts verified by `make check-examples` |
 
-### Scenario Management
+---
 
-| Function | Description |
-|----------|-------------|
-| `CALL scenario_create(name, [desc], [mode := 'delta'\|'materialized'], [from_scenario := parent], [base := catalog], [key_columns := MAP {...}])` | Register a scenario. `materialized` copies every base table; `from_scenario` branches; `base` uses another attached catalog (DuckLake bases pin to creation time); `key_columns` declares row identity for tables without a PK |
-| `CALL scenario_drop(name)` | Remove the scenario and its delta/materialized tables. Refuses while attached or while branches exist |
-| `CALL scenario_freeze(name)` / `scenario_unfreeze(name)` | Reject/allow writes; reads keep working. A frozen materialized scenario is a snapshot |
-| `SELECT * FROM scenario_list()` | `scenario_id, name, mode, frozen, parent, created_at, description, merged_at` |
-| `SELECT * FROM scenario_refresh(name, [key_columns := MAP {...}])` | Deprecated: tables added to the base after `scenario_create` are writable without it. Only declares `key_columns` for keyless tables the scenario does not track yet |
-| `SELECT * FROM scenario_migrate()` | One-way migration of a legacy v0.1 database into the v2 layout |
+## API Reference Summary
 
-### Comparison
+### Catalog & 4-Tier SQL Syntax (DuckDB 2.0+)
 
-| Function | Description |
-|----------|-------------|
-| `SELECT * FROM scenario_diff(scenario, table)` | Diff against origin: `<key cols>` (every column for keyless tables), `change_type` (`added`/`removed`/`modified`), `column_name`, `old_value`, `new_value` |
-| `SELECT * FROM scenario_diff(a, b, table)` | Diff any two sides (`'main'` or any scenario); `old` = side a, `new` = side b |
-| `SELECT * FROM scenario_diff_summary(scenario)` | Per-table `rows_added / rows_modified / rows_removed` |
-| `SELECT * FROM scenario_diff_macros(scenario)` / `(a, b)` | Macro changes: `schema_name, macro_name, macro_type, change_type, old_definition, new_definition` |
+| Tier | Syntax |
+|---|---|
+| Catalog SQL | `ATTACH 'name' AS alias (TYPE scenario [, READ_ONLY])` · `DETACH alias` · `SELECT / INSERT / UPDATE / DELETE / TRUNCATE / MERGE INTO / ON CONFLICT / RETURNING / CREATE OR REPLACE MACRO` |
+| Tier 1 (DDL) | `CREATE [MATERIALIZED] SCENARIO <name> [FROM \| OVER \| WITH KEYS \| COMMENT] [ATTACH [AS <alias>]]` · `ATTACH/DETACH/USE/ALTER/FREEZE/UNFREEZE/DROP SCENARIO [IF EXISTS]` · `SHOW SCENARIOS` |
+| Tier 2 (Diff/Merge) | `DIFF SCENARIO <s> [ON <t>]` · `DIFF SCENARIO <a> AGAINST\|TO\|VS <b> ON <t>` · `DIFF SCENARIO <s> [AGAINST\|TO\|VS <b>] MACROS` · `PREVIEW MERGE SCENARIO <s>` · `MERGE SCENARIO <s> [ON CONFLICT ABORT\|OURS\|THEIRS] [SNAPSHOT <snap> [SCHEMA <sch>]]` |
+| Tier 3 (Reads) | `FROM <t> AT (SCENARIO => '<s>')` · `COMPARE SCENARIOS (s1, s2, ...) AS (<select>)` · `IN SCENARIO <s> <select>` |
+| Tier 4 (Ephemeral) | `WHAT IF (<dml>; ...) SELECT ...` · `WHAT IF (<dml>; ...) COMPARE (<select>)` |
 
-Diffs stream through the engine, so filters and aggregates compose normally and PK columns
-keep their native types. Tables without a PK or a declared `key_columns` are compared as bags
-of rows: every column is the identity and a changed row shows as `removed` + `added`.
+### All 17 Registered Table Functions (DuckDB 1.5.6 & 2.0.1)
 
-### Merge-Back
+| Group | Functions |
+|---|---|
+| **Lifecycle** (8) | `scenario_create`, `scenario_create_attach` *(autocommit-only)*, `scenario_drop(name [, if_exists := false])`, `scenario_freeze`, `scenario_unfreeze` *(refuses merged)*, `scenario_list`, `scenario_refresh` *(deprecated)*, `scenario_migrate` |
+| **Diff** (3) | `scenario_diff(s, t)` / `(a, b, t)`, `scenario_diff_summary(s)`, `scenario_diff_macros(s)` / `(a, b)` |
+| **Merge-Back** (2) | `scenario_merge_preview(s)`, `scenario_merge(s [, on_conflict := 'abort'\|'ours'\|'theirs'] [, snapshot := ...] [, snapshot_schema := ...])` |
+| **Tier 3 / 4** (4) | `scenario_table(table_name, scenario)` *(table first!)*, `scenario_compare(scenarios, query_sql)`, `scenario_eval(scenario, query_sql)`, `scenario_what_if(dml_sql, query_sql [, compare := false])` |
 
-| Function | Description |
-|----------|-------------|
-| `SELECT * FROM scenario_merge_preview(scenario)` | Planned actions: `table_name, key, action, conflict`. Streaming, no side effects; macro changes have `table_name` NULL |
-| `SELECT * FROM scenario_merge(scenario, [on_conflict := 'abort'\|'ours'\|'theirs'], [snapshot := name], [snapshot_schema := schema])` | Apply the delta to the base; returns `tables_changed, rows_applied, conflicts_resolved, macros_changed`. `snapshot` also freezes one schema of the result as a materialized scenario (a pinned version). `abort` (default) throws on conflict; `ours` = scenario wins; `theirs` = base wins. On success the scenario ends frozen with an empty delta; a scenario with nothing to merge is a no-op and stays open |
+### Settings (4)
 
-### Snapshots and Audit Notes
+| Setting | Default | Purpose |
+|---|---|---|
+| `anofox_scenario_suppression_hash_limit` | `4194304` | Max `U`/`D` keys hashed in memory per table for parallel scans (`0` = always index probe) |
+| `anofox_scenario_allow_internal_writes` | `false` | Escape hatch allowing SQL writes/DDL on `__anofox_scenario` (for `IMPORT DATABASE` / repair) |
+| `anofox_scenario_telemetry_enabled` | `true` | Anonymous load-event telemetry (also `DATAZOO_DISABLE_TELEMETRY=1`; auto-off in CI) |
+| `datazoo_banner` | `true` | Daily interactive terminal banner (also `DATAZOO_NO_BANNER=1`) |
 
-There is no separate snapshot or protocol API. For a point-in-time capture, create a
-materialized scenario and freeze it:
-
-<!-- doc-snippets: new session -->
-```sql
-CALL scenario_create('q2_approved', mode := 'materialized');
-CALL scenario_freeze('q2_approved');
-```
-
-For audit notes, use a plain table — see the recipe in
-[docs/API_REFERENCE.md](docs/API_REFERENCE.md#protocols--audit-notes).
-
-For complete API documentation, including isolation tiers and current limitations, see
-[docs/API_REFERENCE.md](docs/API_REFERENCE.md).
+Full parameter details, edge cases, and examples: [docs/API_REFERENCE.md](docs/API_REFERENCE.md).
 
 ---
 
 ## 🤖 Claude Code Skills (AI pair-programming)
 
-**Branching is easier when your AI assistant knows the semantics.** anofox-scenario ships an
-installable [Claude Code](https://claude.com/claude-code) plugin. Its skills are organised by
-what you are trying to do rather than by function, and every SQL example in them is executed
-against the extension before a release. Ask for *"model US demand +10% and EU -20% as two
-variants and compare them by region"* or *"dry-run this price import, show me the diff, and
-merge it with base winning conflicts"*, and Claude writes the `scenario_create` / `ATTACH` /
-`scenario_diff` / `scenario_merge` SQL.
-
-Install in any Claude Code session:
+Install the bundled [Claude Code](https://claude.com/claude-code) plugin so your assistant knows
+every 4-tier SQL statement, portable function, constraint rule, and error message:
 
 ```
 /plugin marketplace add DataZooDE/anofox-scenario
@@ -375,16 +391,14 @@ Install in any Claude Code session:
 ```
 
 | Skill | Use it to |
-|-------|-----------|
-| `anofox-scenario-what-if` | Build plan variants (S&OP, budgets), branch them, compare KPIs and rows across variants, forecast per scenario with `anofox_forecast` |
-| `anofox-scenario-safe-change` | Dry-run an ETL step, migration or bulk fix, review the diff and merge preview, merge with a conflict policy or discard |
-| `anofox-scenario-snapshot-audit` | Freeze an approved plan, pin to a DuckLake snapshot, see what changed since approval, keep audit notes |
-| `anofox-scenario-reference` | Look up signatures, row identity, constraints, transactions and concurrency, and the cause and fix for each error message |
+|---|---|
+| `anofox-scenario-what-if` | Build plan variants (S&OP, budgets), branch them, run `COMPARE SCENARIOS` / `AT (SCENARIO => ...)` / ephemeral `WHAT IF`, forecast per scenario |
+| `anofox-scenario-safe-change` | Dry-run bulk DML / `MERGE INTO` / mapping macros, review `DIFF SCENARIO` and `PREVIEW MERGE SCENARIO`, resolve 3-way drift conflicts |
+| `anofox-scenario-snapshot-audit` | Freeze approved materialized or DuckLake baselines, pin mapping macro schemas, diff vs live actuals, keep audit logs |
+| `anofox-scenario-reference` | Look up all 17 functions, 4-tier syntax, settings, transactions, concurrency, and error → cause → fix |
 
-The skills live in [`plugins/anofox-scenario/`](plugins/anofox-scenario/). For in-repo
-development, load them directly with `claude --plugin-dir ./plugins/anofox-scenario`.
-Combine with the [anofox-forecast plugin](https://github.com/DataZooDE/anofox-forecast#-claude-code-skills-ai-pair-programming)
-for forecasting inside scenarios.
+See [`plugins/anofox-scenario/README.md`](plugins/anofox-scenario/README.md). Test locally with
+`claude --plugin-dir ./plugins/anofox-scenario`.
 
 ---
 
@@ -399,15 +413,17 @@ cd anofox-scenario
 
 GEN=ninja make          # fast incremental build
 make debug              # debug build with symbols
-make test               # 1,100+ assertions across 28 test files
+make test               # 3,800+ assertions across 65 test files (63 SQL + 2 C++)
+GEN=ninja make release && make check-docs && make check-examples
+scripts/check_compat_stray_headers.sh
 
 ./build/release/test/unittest "test/sql/attach_basic.test"   # one test file
 ```
 
-To try a locally built extension:
+Try a locally built extension (pass `-unsigned` on DuckDB 2.0):
 
 ```bash
-./build/release/duckdb
+./build/release/duckdb -unsigned
 ```
 
 ```sql
@@ -415,51 +431,40 @@ LOAD 'build/release/extension/anofox_scenario/anofox_scenario.duckdb_extension';
 SELECT * FROM duckdb_extensions() WHERE extension_name = 'anofox_scenario';
 ```
 
-For how the extension works internally — the read and write paths, the delta contract, the
-isolation tiers, and a map of the source tree — see
-[docs/spec/architecture.md](docs/spec/architecture.md).
+Internals & architecture: [docs/architecture/README.md](docs/architecture/README.md).
 
 ---
 
 ## Limitations
 
-- **DDL restrictions**: schema modifications are not permitted inside scenarios, except
-  `CREATE [OR REPLACE] MACRO` / `DROP MACRO`
-- **Keyless tables**: tables with no PRIMARY KEY use bag semantics for UPDATE/DELETE/MERGE
-  INTO, `scenario_diff` and merge-back (host and DuckLake bases). `ON CONFLICT` needs a `UNIQUE`
-  conflict target. Declare `key_columns :=` for keyed matching
-- **Overlay isolation**: in the default `delta` mode, base changes show through unless the
-  scenario touched the same key — use `mode := 'materialized'` or a DuckLake `base :=` for
-  full isolation
+- **DDL restrictions:** table DDL is rejected inside scenarios; `CREATE [OR REPLACE] MACRO` and
+  `DROP MACRO` are supported.
+- **Keyless tables:** tables without a PK or `WITH KEYS` / `key_columns :=` use bag semantics.
+- **Overlay isolation:** default delta scenarios show live base edits on untouched rows — use
+  `MATERIALIZED` or `OVER <ducklake>` for complete isolation.
+- **`WHAT IF` scope:** pure algebraic CTE rewrite does **not** enforce table constraints and
+  rejects `UPDATE ... FROM`, `DELETE ... USING`, `MERGE INTO`, `ON CONFLICT`, `TRUNCATE`,
+  `RETURNING`, tuple `SET`, and DML CTEs.
+- **Tier 3 macro dispatch:** `COMPARE SCENARIOS`, `IN SCENARIO`, and unattached
+  `scenario_table` over views rewrite tables/views only, not branched macros.
+- **DuckLake:** merge requires autocommit; keyed `DELETE ... RETURNING` and any
+  `MERGE INTO ... RETURNING` on non-DuckDB bases are not supported yet.
 
-See [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for the complete list.
-
----
-
-## Contributing
-
-Contributions are welcome. Development is test-first: add a failing case in `test/sql/`, make it
-pass, and keep `make test` green. See [Development](#development) for build commands and
-[docs/spec/architecture.md](docs/spec/architecture.md) for how the internals fit together.
-
-Bug reports are most useful with a minimal reproducer — the `CREATE TABLE`, the
-`scenario_create`, and the statement that misbehaves.
+Complete list: [docs/API_REFERENCE.md](docs/API_REFERENCE.md#macros).
 
 ---
 
-## Feedback
+## Feedback & Telemetry
 
-If `anofox_scenario` misbehaves or does something surprising, please
-[open an issue](https://github.com/DataZooDE/anofox-scenario/issues). Scenario
-lifecycles interact with real schemas and constraints we cannot reproduce here, so a
-report with your setup is the fastest path to a fix. Errors from the lifecycle
-functions end with that link.
+If `anofox_scenario` misbehaves, please [open an issue](https://github.com/DataZooDE/anofox-scenario/issues)
+with a minimal reproducer. Unexpected internal errors from scenario functions include that link.
 
-If it saved you time, a star on the repo helps other people find it.
+The extension emits an anonymous `extension_loaded` telemetry event (version + platform only);
+disable with `SET anofox_scenario_telemetry_enabled = false;` (or env
+`DATAZOO_DISABLE_TELEMETRY=1`, auto-off in CI). Silence the daily interactive terminal banner
+with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`.
 
-The first time you load the extension in an interactive terminal each day, a small
-banner says the same thing. It never prints when output is piped, in notebooks, or in
-CI. Silence it with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`.
+---
 
 ## License
 
@@ -467,22 +472,22 @@ This project is licensed under the **Business Source License 1.1 (BSL)**.
 
 | | |
 |---|---|
-| 📜 **License** | [BSL 1.1](LICENSE) |
-| ✅ **Production Use** | Allowed — use it internally in your business |
-| ✅ **Development, research, evaluation** | Allowed |
-| ✅ **Modification and distribution** | Allowed — under BSL terms |
-| ❌ **Hosted or embedded offering** | Not allowed — no SaaS offering or embedding in a product for third parties without a commercial license from [DataZoo GmbH](https://www.datazoo.de) |
-| 📅 **Change Date** | 5 years from first publication → MPL 2.0 |
-
-See the [LICENSE](LICENSE) file for the complete license text.
+| **License** | [BSL 1.1](LICENSE) |
+| **Production Use** | Allowed — use it internally in your business |
+| **Development, research, evaluation** | Allowed |
+| **Modification and distribution** | Allowed — under BSL terms |
+| **Hosted or embedded offering** | Not allowed without a commercial license from [DataZoo GmbH](https://www.datazoo.de) *(i.e., exposing the scenario API as a managed service or inside a product shipped to third parties; internal use is fine)* |
+| **Change Date** | 5 years from first publication → MPL 2.0 |
 
 ---
 
 ## Related Projects
 
-- [DuckDB](https://duckdb.org/) - The in-process analytical database
-- [anofox-forecast](https://github.com/DataZooDE/anofox-forecast) - Statistical timeseries forecasting
-- [DuckLake](https://github.com/duckdb/ducklake) - Lakehouse metadata management
+- [DuckDB](https://duckdb.org/) — The in-process analytical database
+- [anofox-forecast](https://github.com/DataZooDE/anofox-forecast) — Statistical timeseries forecasting
+- [anofox-decide](https://github.com/DataZooDE/anofox-decide) — Calibrated decision models & PEG SQL dialect for DuckDB
+- [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) — Declarative charting inside DuckDB SQL
+- [DuckLake](https://github.com/duckdb/ducklake) — Lakehouse metadata management
 
 ---
 

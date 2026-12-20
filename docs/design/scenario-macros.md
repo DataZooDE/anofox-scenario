@@ -1,7 +1,11 @@
 # Design: branching macros in scenarios
 
-Status: proposed (draft PR, for review). Changes a deliberate rule: until now *all* DDL inside a
-scenario was rejected.
+> **Status: implemented** (macro branching, `scenario_diff_macros`, `macros_changed`, and
+> `snapshot :=` / `snapshot_schema :=` shipped).
+> See also: [User Guide: Snapshots, Macros & Audit](../guide/05-snapshots-macros-and-audit.md) ·
+> [Architecture: Schema Evolution & Macros](../architecture/schema-evolution-and-macros.md) ·
+> [API Reference](../API_REFERENCE.md#macros).
+> Changes a deliberate rule: until macro branching shipped, *all* DDL inside a scenario was rejected.
 
 ## Why
 
@@ -147,8 +151,8 @@ the rows, so a failure rolls back both:
   the scenario dropped it);
 - `theirs` leaves the base macro alone.
 
-Counts: a fourth result column, `macros_changed`, counts the applied macro changes (decided in
-review; `tables_changed` counts tables only), `conflicts_resolved` counts one per conflicting
+Counts: a fourth result column, `macros_changed`, counts the applied macro changes
+(`tables_changed` counts tables only); `conflicts_resolved` counts one per conflicting
 macro as for rows. A scenario whose only
 change is a macro has a merge plan, so it is merged and frozen, not treated as an empty merge.
 
@@ -159,7 +163,7 @@ change is a macro has a merge plan, so it is merged and frozen, not treated as a
   is frozen for good (`scenario_unfreeze` refuses), so its overlay is an immutable record of the
   approved definitions: `scenario_diff_macros('<merged>')` still shows what it changed, and
   `scenario_diff_macros('main', '<merged>')` shows how the base has moved since.
-- **Run pinning (decided: a version pins everything, scoped to a schema).** A run must keep
+- **Run pinning (schema-scoped version snapshots).** A run must keep
   the mapping version it started with: the macros the version changed, the helper macros it did
   not change, and the qualifier and code tables. Mappings live in a schema of their own
   (`mapping`), so the merge can freeze that schema:
