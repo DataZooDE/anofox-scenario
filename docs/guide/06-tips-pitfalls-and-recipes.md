@@ -111,7 +111,7 @@ For tamper resistance within DuckDB, load the extension and run
 |---|---|---|
 | `anofox_scenario_suppression_hash_limit` | `4194304` | Max updated/deleted keys per table hashed in memory (~16 B each) for lock-free parallel scans; above it, scans probe the delta PK index (less RAM, serialized). `0` always uses the index. |
 | `anofox_scenario_allow_internal_writes` | `false` | Escape hatch for `IMPORT DATABASE`, `COPY FROM DATABASE`, or repair. |
-| `anofox_scenario_telemetry_enabled` | `true` | Anonymous load event only. Set before `SET lock_configuration = true;`. Use env `DATAZOO_DISABLE_TELEMETRY=1` to suppress the load event itself (auto-off in CI). |
+| `anofox_scenario_telemetry_enabled` | `true` | Anonymous `extension_loaded` envelope only (EU PostHog cloud; see [TELEMETRY.md](../../TELEMETRY.md)). Set before `SET lock_configuration = true;`. Use env `DATAZOO_DISABLE_TELEMETRY=1` to suppress the load event itself (auto-off in CI). |
 | `datazoo_banner` | `true` | Daily interactive terminal banner. Silence with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`. |
 
 - **Multi-statement `WHAT IF` in DuckDB CLI:** DuckDB's interactive/piped CLI splits on lines

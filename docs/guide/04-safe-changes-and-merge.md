@@ -170,12 +170,13 @@ Because a successful merge empties the scenario's row delta, save a lightweight 
 merging if you may need to undo later:
 
 ```sql
+-- Continues from the session above (sc_drop3)
 CREATE TABLE IF NOT EXISTS merge_log (
-    scenario VARCHAR, table_name VARCHAR, key_id INTEGER,
+    scenario VARCHAR, table_name VARCHAR, key_id VARCHAR,
     change_type VARCHAR, column_name VARCHAR, old_value VARCHAR, new_value VARCHAR
 );
 INSERT INTO merge_log
-SELECT 'sc_drop3', 'sc_txn_prod', id, change_type, column_name, old_value, new_value
+SELECT 'sc_drop3', 'sc_txn_prod', CAST(id AS VARCHAR), change_type, column_name, old_value, new_value
 FROM (DIFF SCENARIO sc_drop3 ON sc_txn_prod);
 ```
 
@@ -199,4 +200,4 @@ A branch carries its parent's changes. To apply a chosen variant from a branchin
 - On non-DuckDB bases (e.g., DuckLake), keyed `DELETE ... RETURNING` and any
   `MERGE INTO ... RETURNING` are not supported yet — `SELECT` affected rows beforehand.
 - For bulk dry runs that need schema changes (`ADD COLUMN` + backfill), see
-  [06 Tips, Pitfalls & Recipes](06-tips-pitfalls-and-recipes.md#base-schema-changes).
+  [06 Tips, Pitfalls & Recipes](06-tips-pitfalls-and-recipes.md#4-base-schema-changes).

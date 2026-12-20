@@ -62,11 +62,11 @@ ROLLBACK;
 
 -- Save a pre-merge undo record before committing the merge
 CREATE TABLE merge_log (
-    scenario VARCHAR, sku VARCHAR, change_type VARCHAR,
-    column_name VARCHAR, old_value VARCHAR, new_value VARCHAR
+    scenario VARCHAR, table_name VARCHAR, key_id VARCHAR,
+    change_type VARCHAR, column_name VARCHAR, old_value VARCHAR, new_value VARCHAR
 );
 INSERT INTO merge_log
-SELECT 'twin_calib', sku, change_type, column_name, old_value, new_value
+SELECT 'twin_calib', 'twin_stock', sku, change_type, column_name, old_value, new_value
 FROM (DIFF SCENARIO twin_calib ON twin_stock);
 
 -- Commit merge: base wins SKU-2 ('Pump Gen-2'), scenario applies SKU-3, SKU-4, SKU-5

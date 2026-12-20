@@ -37,6 +37,9 @@ CREATE MATERIALIZED SCENARIO budget_approved COMMENT 'Board sign-off 2026-03-14'
 FREEZE SCENARIO budget_approved;
 COMMIT;
 
+-- This atomic pair guarantees both statements succeed or roll back together, so the
+-- snapshot is consistent at the exact moment it is frozen.
+
 -- Base moves on afterwards:
 UPDATE sa_budget SET amount = 80000 WHERE cost_center = 'CC-200';
 INSERT INTO sa_budget VALUES ('CC-400', 12000, 'hr');
@@ -60,7 +63,9 @@ when you only want to apply a delta without reverting newer base edits.
 
 ### Append-only audit log
 
-Keep governance metadata in a plain, append-only SQL table inside the same `.duckdb` file:
+Keep governance metadata in a plain, append-only SQL table inside the same `.duckdb` file
+(note: [`examples/06_approved_snapshots_and_audit.sql`](../../examples/06_approved_snapshots_and_audit.sql)
+uses unprefixed `audit_events` / `audit_events_seq` with the same schema):
 
 ```sql
 CREATE SEQUENCE IF NOT EXISTS sa_audit_seq;
@@ -163,6 +168,7 @@ MERGE SCENARIO map_v2 SNAPSHOT map_v2_pinned SCHEMA mapping;
 -- Live base runs v2; the pinned job still sees v1's code AND v1's macro!
 SELECT mapping.map_code(' ag ')       AS live_v2,
        run_v1.mapping.map_code(' ag ') AS pinned_v1;
+SELECT src, tgt FROM run_v1.mapping.codes ORDER BY src;
 ```
 
 ### Macro rules to remember

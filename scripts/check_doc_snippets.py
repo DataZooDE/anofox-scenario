@@ -149,7 +149,8 @@ INSTALL_RE = re.compile(r"^\s*INSTALL\s+([A-Za-z0-9_]+)\b[^;]*;", re.IGNORECASE 
 DUCKLAKE_RE = re.compile(r"ducklake:", re.IGNORECASE)
 DOT_COMMAND_RE = re.compile(r"^\s*\.[A-Za-z]", re.MULTILINE)
 PROSE_ERROR_RE = re.compile(
-    r"\b(?:fails?|failing|errors?|refuses?|rejected|throws?)\s+(?:with\s+)?\(?`([^`]+)`", re.IGNORECASE
+    r"\b(?:fails?|failed|failing|errors?|refuses?|refused|rejects?|rejected|throws?|threw|raises?|aborts?|aborted)\s+(?:with\s+)?\(?`([^`]+)`",
+    re.IGNORECASE,
 )
 REQUIRES_RE = re.compile(r"^\s*--\s*requires:\s*([A-Za-z0-9_,\s-]+)", re.IGNORECASE | re.MULTILINE)
 NEW_SESSION_RE = re.compile(r"\A\s*--\s*doc-snippets:\s*new session", re.IGNORECASE)
@@ -195,7 +196,17 @@ def changed_doc_files(ref):
 
 def shared_inputs_changed(ref):
     result = subprocess.run(
-        ["git", "diff", "--name-only", ref, "--", "src", "scripts", "plugins/anofox-scenario/.claude-plugin"],
+        [
+            "git",
+            "diff",
+            "--name-only",
+            ref,
+            "--",
+            "src",
+            "scripts",
+            "plugins/anofox-scenario/.claude-plugin",
+            ".claude-plugin/marketplace.json",
+        ],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -276,9 +287,11 @@ def load_lines(path):
 def load_expected_errors(path):
     """<file>TAB<first line or id>[TAB<error substring>] -> {key: substring-or-None}."""
     entries = {}
-    for line in load_lines(path):
+    for line_no, line in enumerate(load_lines(path), 1):
         parts = line.split("\t")
         key = "\t".join(parts[:2])
+        if key in entries:
+            print(f"WARN: duplicate key in {os.path.basename(path)} (entry #{line_no}): {key}", file=sys.stderr)
         entries[key] = parts[2] if len(parts) > 2 and parts[2] else None
     return entries
 
@@ -454,10 +467,15 @@ def output_matches(out_lines, expected_lines):
 
 def load_expected_output(path):
     entries = {}
-    for line in load_lines(path):
+    for line_no, line in enumerate(load_lines(path), 1):
         parts = line.split("\t")
-        if len(parts) >= 3:
-            entries["\t".join(parts[:2])] = parts[2].split("\\n")
+        if len(parts) < 3 or not parts[2]:
+            print(f"ERROR: malformed row in {path} (entry #{line_no}): expected 3 non-empty tab-separated columns", file=sys.stderr)
+            sys.exit(2)
+        key = "\t".join(parts[:2])
+        if key in entries:
+            print(f"WARN: duplicate key in {os.path.basename(path)} (entry #{line_no}): {key}", file=sys.stderr)
+        entries[key] = parts[2].split("\\n")
     return entries
 
 
@@ -575,11 +593,58 @@ def check_plugin_and_versions():
     return rows
 
 
+_heading_slugs_cache = {}
+
+
+def _github_slug(heading_text):
+    # Strip inline markdown links [label](url) -> label, code ticks, and HTML tags
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading_text)
+    s = s.replace("`", "")
+    s = re.sub(r"<[^>]+>", "", s)
+    s = s.strip().lower()
+    # Keep Unicode word chars, spaces, and hyphens; drop punctuation (matches GitHub anchor rules)
+    s = re.sub(r"[^\w\s-]", "", s)
+    s = s.replace(" ", "-")
+    return s
+
+
+def _md_heading_slugs(abs_md_path):
+    norm = os.path.normpath(abs_md_path)
+    if norm in _heading_slugs_cache:
+        return _heading_slugs_cache[norm]
+    slugs = set()
+    counts = {}
+    in_fence = False
+    try:
+        content = read_text(norm)
+    except (OSError, UnicodeDecodeError):
+        _heading_slugs_cache[norm] = slugs
+        return slugs
+    for line in content.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if not m:
+            continue
+        base = _github_slug(m.group(1))
+        if not base:
+            continue
+        idx = counts.get(base, 0)
+        counts[base] = idx + 1
+        slugs.add(base if idx == 0 else f"{base}-{idx}")
+    _heading_slugs_cache[norm] = slugs
+    return slugs
+
+
 def check_relative_links(rel_path, text):
-    """Verify local relative markdown links resolve to existing files (outside code fences)."""
+    """Verify local relative markdown links and #fragment anchors resolve (outside code fences)."""
     rows = []
     in_fence = False
-    base_dir = os.path.dirname(os.path.join(REPO_ROOT, rel_path))
+    abs_self = os.path.join(REPO_ROOT, rel_path)
+    base_dir = os.path.dirname(abs_self)
     for i, line in enumerate(text.splitlines()):
         if line.strip().startswith("```"):
             in_fence = not in_fence
@@ -590,14 +655,26 @@ def check_relative_links(rel_path, text):
         cleaned = re.sub(r"`[^`]*`", "", line)
         for m in MD_LINK_RE.finditer(cleaned):
             target = m.group(1).strip()
-            if not target or target.startswith(("#", "http://", "https://", "mailto:", "file://", "<")):
+            if not target or target.startswith(("http://", "https://", "mailto:", "file://", "<")):
                 continue
-            path_part = target.split("#", 1)[0].split("?", 1)[0]
+            if target.startswith("#"):
+                frag = target[1:].lower()
+                if frag and frag not in _md_heading_slugs(abs_self):
+                    rows.append(("FAIL", rel_path, str(i + 1), "", f"broken anchor link: {target}"))
+                continue
+            no_query = target.split("?", 1)[0]
+            if "#" in no_query:
+                path_part, frag = no_query.split("#", 1)
+                frag = frag.lower()
+            else:
+                path_part, frag = no_query, ""
             if not path_part:
                 continue
             abs_target = os.path.normpath(os.path.join(base_dir, path_part))
             if not os.path.exists(abs_target):
                 rows.append(("FAIL", rel_path, str(i + 1), "", f"broken relative link: {target}"))
+            elif frag and abs_target.endswith(".md") and frag not in _md_heading_slugs(abs_target):
+                rows.append(("FAIL", rel_path, str(i + 1), "", f"broken anchor link: {target}"))
     return rows
 
 
@@ -617,7 +694,7 @@ _corpus = None
 
 
 def error_corpus():
-    """All C++ string literals of the extension and of DuckDB, adjacent literals joined,
+    """List of C++ string literals of the extension and of DuckDB, adjacent literals joined,
     printf specifiers replaced by the docs' placeholder."""
     global _corpus
     if _corpus is not None:
@@ -634,8 +711,14 @@ def error_corpus():
                     continue
                 for m in re.finditer(r'"(?:[^"\\\n]|\\.)*"(?:\s*"(?:[^"\\\n]|\\.)*")*', code):
                     literal = "".join(STRING_LITERAL_RE.findall(m.group(0)))
-                    parts.append(PRINTF_RE.sub("\u2026", literal.replace('\\"', '"').replace("\\'", "'")))
-    _corpus = "\n".join(parts)
+                    literal = (
+                        literal.replace('\\"', '"')
+                        .replace("\\'", "'")
+                        .replace("\\n", " ")
+                        .replace("\\t", " ")
+                    )
+                    parts.append(PRINTF_RE.sub("\u2026", literal))
+    _corpus = parts
     return _corpus
 
 
@@ -684,8 +767,8 @@ def error_text_known(span, foreign_set, matched_foreign):
         return True
     corpus = error_corpus()
     frags = [f for f in span.replace("...", "\u2026").split("\u2026") if f]
-    pattern = "[^\\n]*?".join(re.escape(f) for f in frags)
-    return re.search(pattern, corpus) is not None
+    compiled = re.compile(".*?".join(re.escape(f) for f in frags))
+    return any(compiled.search(lit) is not None for lit in corpus)
 
 
 def collect_name_mentions(rel_path, text):
@@ -865,18 +948,25 @@ def main():
 
         session = []  # earlier PASS blocks of the current session
         session_needs_peg = False
+        file_block_keys = set()
         for block_text, start_line, new_session in extract_sql_blocks(text):
             first_line = first_non_comment_line(block_text)
             key_id = block_key_id(block_text)
             key = f"{rel_path}\t{key_id}"
             all_block_keys.add(key)
+            is_dup_pinned = key in file_block_keys and (
+                key in expected_errors or key in expected_output or key in synopsis_keys
+            )
+            file_block_keys.add(key)
             if new_session or NEW_SESSION_RE.search(block_text):
                 session = []
                 session_needs_peg = False
 
             needs = needed_extensions(block_text)
             block_needs_peg = uses_peg_grammar(block_text) or session_needs_peg
-            if DOT_COMMAND_RE.search(block_text):
+            if is_dup_pinned:
+                status, detail = "FAIL", "duplicate pinned block key; add -- doc-snippets: id=<name>"
+            elif DOT_COMMAND_RE.search(block_text):
                 status, detail = "FAIL", "CLI dot-commands are not allowed in doc blocks"
             elif needs is None:
                 status, detail = "SKIP-EXTERNAL", "network block, not executed"
@@ -923,8 +1013,17 @@ def main():
                 else:
                     status, detail = "FAIL", first_error_line(err)
 
+            if status == "SKIP-EXTERNAL" and (key in expected_errors or key in expected_output):
+                detail += " (pinned output/error not exercised in this run)"
+
             rows.append((status, rel_path, str(start_line + 1), first_line[:100], detail))
             counts[status] += 1
+
+    if examples_only:
+        for key in sorted(expected_output):
+            if key.startswith("examples/") and key not in all_block_keys:
+                rows.append(("STALE", key.split("\t", 1)[0], "", "", f"stale support-file entry: {key}"))
+                counts["STALE"] += 1
 
     if is_full_scan:
         # Reverse coverage: every registered scenario_* function must be named in skills/.
