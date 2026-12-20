@@ -799,6 +799,119 @@ reports `merged_at`). An empty plan is the exception (above).
 
 ---
 
+## 4-tier SQL syntax extension & dual-build backing functions
+
+The 4-tier SQL syntax extension (`catalog/scenario_grammar.cpp`) lowers DuckDB 2.0 PEG rules
+onto dual-build backing table functions (`lifecycle/scenario_syntax.cpp` and
+`lifecycle/scenario_lifecycle.cpp`), so every capability works both as first-class SQL syntax on
+DuckDB 2.0 and via table functions on DuckDB 1.5.6.
+
+### Build detection & AST compatibility
+
+`CMakeLists.txt` mirrors `DUCKDB_COMPAT_CREATE_TRIGGER` by inspecting
+`${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}` for `src/include/duckdb/parser/grammar_extension.hpp`
+and `src/include/duckdb/parser/peg/dialect_extension.hpp` (never `__has_include`, so a system
+header cannot trigger on a 1.5.6 build), defining `-DANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1` on
+DuckDB 2.0 and `0` on 1.5.6. When `0`, `ScenarioGrammar::Register` compiles to a no-op.
+
+`lifecycle/scenario_syntax.cpp` compiles unconditionally on both lines with zero `#if` version
+checks at call sites, using shape-based SFINAE shims in `include/catalog/scenario_compat.hpp`:
+`ForEachSetChildMutable`, `CteQueryMutable`, `ColumnNamesMutable`, `SubqueryMutable`,
+`DmlNodeMutable`, `HasDmlCteMap`, `InsertColumnsStr`, `InsertIsByName`, and
+`UpdateColumnsStr`.
+
+### Grammar & dialect registration
+
+`ScenarioGrammar::Register` registers both:
+
+- `ScenarioGrammarExtension` (`GrammarExtension("scenario")`), activated via
+  `SET active_grammar_extensions = ['scenario']`;
+- `ScenarioDialectExtension` (`DialectExtension("scenario")`), activated via
+  `SET current_dialect = 'scenario'`.
+
+Both call `BuildScenarioGrammarChanges()` so their rule sets never diverge, and catch
+`INVALID_INPUT` containing `"already"` for idempotent double-load in tests. All rules use
+DuckDB's default tokenizer and **contextual keywords only** (zero `ReservedKeyword` additions,
+so `scenario`, `scenarios`, `diff`, `against`, `vs`, `preview`, `unfreeze`, `keys`, `compare`,
+`what`, `macros`, `snapshot`, `conflict`, `abort`, `ours`, `theirs`, `over`, `materialized` stay
+plain identifiers; `FREEZE` and `AT` are existing `TypeNameKeyword`s).
+
+Rule precedence avoids ambiguity with core SQL:
+
+- `MergeScenarioStmt` (`MERGE SCENARIO ...`) is prepended before `MergeIntoStatement`
+  (`MERGE INTO ...`), so even `MERGE INTO scenario ...` backtracks cleanly at `'SCENARIO'`.
+- `ScenarioAtTableRef` (`AT (SCENARIO => ...)`) is prepended before `BaseTableRef`
+  (`AT (VERSION|TIMESTAMP => ...)`), backtracking cleanly at `'SCENARIO'`.
+- `SelectAtom` choices are prepended least-specific first (`DiffScenarioSummary`,
+  `DiffScenarioTable`, `DiffScenarioCompareTable`, `DiffScenarioMacros`; and
+  `WhatIfSelectAtom` before `WhatIfCompareAtom`), so the most specific PEG rule wins.
+
+### Host catalog unwrapping (`ResolveHostCatalog`)
+
+When `USE <alias>` or `USE SCENARIO <alias>` is active, `DatabaseManager::GetDefaultDatabase`
+points at the `ScenarioCatalog` rather than the host database. `ScenarioCatalog::ResolveHostCatalog`
+unwraps `ScenarioCatalog::host_catalog_name` across all host-lookup sites (`lifecycle/scenario_lifecycle.cpp`,
+`lifecycle/scenario_diff.cpp`, `lifecycle/scenario_merge.cpp`, `lifecycle/scenario_migrate.cpp`,
+`catalog/scenario_macros.cpp`, `catalog/scenario_storage_extension.cpp`, and `lifecycle/scenario_syntax.cpp`)
+so `SHOW SCENARIOS`, `DIFF SCENARIO`,
+`PREVIEW MERGE SCENARIO`, `MERGE SCENARIO`, lifecycle statements, and all `scenario_*()`
+functions keep working while a scenario is the active catalog.
+
+### Lowering by tier
+
+- **Tier 1 (Lifecycle & catalog DDL):** `CREATE [MATERIALIZED] SCENARIO` lowers to
+  `CallStatement("scenario_create", ...)` (transactional), or `scenario_create_attach` when
+  `ATTACH` is present (`ScenarioCreateAttachExecute` enforces
+  `context.transaction.IsAutoCommit()` before touching the registry so a failed attach rolls back
+  atomically). `ATTACH SCENARIO` / `DETACH SCENARIO` / `USE SCENARIO` lower to DuckDB
+  `AttachStatement` / `DetachStatement` / `SetVariableStatement("schema", ...)`. `ALTER SCENARIO`
+  and `FREEZE`/`UNFREEZE`/`DROP SCENARIO` lower to `scenario_freeze`, `scenario_unfreeze`,
+  `scenario_refresh`, and `scenario_drop(..., if_exists := ...)`. `SHOW SCENARIOS` lowers to a
+  composable `SelectNode` over `scenario_list()`.
+- **Tier 2 (Composable diff & merge):** `DIFF SCENARIO` and `PREVIEW MERGE SCENARIO` lower to
+  composable `SelectStatement`s over `scenario_diff`, `scenario_diff_summary`,
+  `scenario_diff_macros`, and `scenario_merge_preview` (encoding dotted/schema-qualified names via
+  `ScenarioDelta::EncodeLogicalName` and rejecting foreign catalog qualifiers). `MERGE SCENARIO`
+  lowers to `CallStatement("scenario_merge", ...)`.
+- **Tier 3 (Zero-ATTACH reads & fan-out):**
+  - `ScenarioDiff::ResolveTarget` and `ScenarioDiff::MergedRelationSQL` live in
+    `include/lifecycle/scenario_diff.hpp` so `scenario_table`, `scenario_compare`, and
+    `scenario_eval` reuse the exact same snapshot pinning, materialized copy resolution, keyless
+    bag multiplicity, and shape checks.
+  - `scenario_table(table_name, scenario)` (`AT (SCENARIO => ...)`) uses an attached
+    `ScenarioCatalog` fast path (routing through `ScenarioScan`) whenever the scenario is
+    attached on the current host, otherwise emitting an unattached read-only subquery (`'main'`
+    passthrough, view AST rewriting, or `MergedRelationSQL`).
+  - `RewriteQueryTableRefs` walks `SelectNode`, `SetOperationNode`, `JoinRef`, `SubqueryRef`,
+    `PivotRef`, `TableFunctionRef`, `ExpressionListRef`, `ShowRef`, and nested `ParsedExpression`
+    subqueries with a lexical `cte_stack`: non-recursive CTEs are absent while rewriting their
+    own body (so `WITH demand AS (SELECT * FROM demand)` rewrites the inner base table) and
+    added for subsequent CTEs and the body, while `RECURSIVE_CTE_NODE` names are in scope inside
+    their own body. Aliases (defaulting to the table name), column aliases, and `TABLESAMPLE` are
+    preserved. `scenario_compare` clones and rewrites per scenario, tagging each arm with
+    `'<s>' AS scenario` and combining via `UNION ALL`; `scenario_eval` rewrites a single query.
+- **Tier 4 (Ephemeral `WHAT IF` — `scenario_what_if`):**
+  Runs purely in `bind_replace` via algebraic chained CTEs (`__anofox_wif_0`, ...), with zero
+  writes to `__anofox_scenario`, working over read-only hosts, views, DuckLake, and Parquet/file
+  paths (`LooksLikeFilePath` emits single-quoted literals):
+  - `DELETE`: `SELECT * FROM <prev> AS <alias> WHERE NOT COALESCE((<cond>), false)` (NULL-safe).
+  - `UPDATE`: normalizes qualified `ColumnRefExpression`s (`schema.tbl.col`, `cat.schema.tbl.col`,
+    `tbl.col`) to `<alias>.<col>`, expands `DEFAULT`, and emits
+    `CASE WHEN COALESCE((<cond>), false) THEN CAST((<expr>) AS <type>) ELSE <alias>.<col> END`
+    per non-generated column (recomputing generated columns on top).
+  - `INSERT`: rewrites source `SELECT`/`VALUES` against `current_cte` *before* advancing
+    `current_cte[target]`, expands `DEFAULT`, binds source arity positionally as
+    `__anofox_ins(__c0, ...)`, and projects non-generated columns in schema order via
+    `SELECT * FROM <prev> UNION ALL ...`.
+  - Unsupported constructs (`UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... ON CONFLICT` /
+    `OR REPLACE` / `OR IGNORE` / `BY NAME` / `DEFAULT VALUES`, `MERGE INTO`, `RETURNING`, DML
+    `WITH` CTEs, DDL) fail with `WHAT IF does not support …; use a persistent scenario (CREATE SCENARIO) instead`.
+  - Emits an outer `WITH __anofox_wif_0 AS (...), ... SELECT * FROM (<rewritten_query>) AS __anofox_wif_out`
+    wrapper so user CTEs inside `query_sql` preserve `InsertionOrderPreservingMap` declaration
+    order; when `compare := true`, unions `'main'` and `'what_if'` arms.
+
+---
+
 ## DuckDB versions
 
 One source tree builds against DuckDB v2.0.1 (the submodule pin) and v1.5.6, the two lines
@@ -836,10 +949,11 @@ anything else.
 
 | Path | Responsibility |
 |------|----------------|
-| `anofox_scenario_extension.cpp` | Entry point, function registration |
+| `anofox_scenario_extension.cpp` | Entry point, function & grammar/dialect registration |
 | `catalog/scenario_storage_extension.cpp` | `ATTACH (TYPE scenario)`, base source resolution |
-| `catalog/scenario_catalog.cpp` | Catalog impl, `BeginWrite`/`MarkHostWrite` write chokepoint |
-| `include/catalog/scenario_compat.hpp` | DuckDB 1.5.6 / 2.0 shims for storage internals |
+| `catalog/scenario_catalog.cpp` | Catalog impl, `ResolveHostCatalog`, `BeginWrite`/`MarkHostWrite` write chokepoint |
+| `include/catalog/scenario_compat.hpp` | DuckDB 1.5.6 / 2.0 shims for storage & AST internals |
+| `include/catalog/scenario_grammar.hpp`, `catalog/scenario_grammar.cpp` | DuckDB 2.0 PEG `GrammarExtension` & `DialectExtension` (`"scenario"`) |
 | `catalog/scenario_schema_entry.cpp` | Synthetic `main` schema, DDL rejection |
 | `catalog/scenario_table_entry.cpp` | Base mirror, virtual identity columns |
 | `catalog/scenario_scan.cpp` | Merge-on-read scan |
@@ -852,8 +966,9 @@ anything else.
 | `catalog/scenario_internal_guard.cpp` | Rejects SQL that writes the internal schema (#55) |
 | `catalog/scenario_schema_change.cpp` | Base `ALTER`/`DROP TABLE` interception, internal-table shape checks and widening (#62) |
 | `catalog/scenario_transaction.cpp` | Transaction shim |
-| `lifecycle/scenario_lifecycle.cpp` | create / drop / freeze / unfreeze / list / refresh (deprecated) |
-| `lifecycle/scenario_diff.cpp` | Streaming diff engine |
+| `lifecycle/scenario_lifecycle.cpp` | create / create_attach / drop / freeze / unfreeze / list / refresh (deprecated) |
+| `include/lifecycle/scenario_diff.hpp`, `lifecycle/scenario_diff.cpp` | Streaming diff engine & shared `ResolveTarget`/`MergedRelationSQL` |
+| `include/lifecycle/scenario_syntax.hpp`, `lifecycle/scenario_syntax.cpp` | Tier 3 & Tier 4 backing table functions (`scenario_table`, `scenario_compare`, `scenario_eval`, `scenario_what_if`) |
 | `lifecycle/scenario_merge.cpp` | Merge-back planning and apply |
 | `lifecycle/scenario_migrate.cpp` | Legacy v0.1 → v2 migration |
 

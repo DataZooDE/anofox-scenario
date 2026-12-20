@@ -30,3 +30,6 @@ plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/recipes.md	INSTALL
 plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/recipes.md	SELECT coalesce(a.cost_center, l.cost_center) AS cost_center,	CC-300|NULL|9000.00
 plugins/anofox-scenario/skills/anofox-scenario-reference/behaviour.md	CREATE TABLE prices (id INTEGER PRIMARY KEY, price INTEGER);	1|11|EUR\n2|20|USD
 plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/SKILL.md	CREATE SCHEMA mapping;	SOLD\nSP
+plugins/anofox-scenario/skills/anofox-scenario-what-if/SKILL.md	SET active_grammar_extensions = ['scenario'];	A|US|2026-01-01|115.00\nEU|250.00|250.00|250.00\nUS|315.00|346.50|362.25
+plugins/anofox-scenario/skills/anofox-scenario-safe-change/SKILL.md	SET active_grammar_extensions = ['scenario'];	stock|1\nB|update|false\n1|1|0|0
+plugins/anofox-scenario/skills/anofox-scenario-snapshot-audit/SKILL.md	SET active_grammar_extensions = ['scenario'];	q2_approved|materialized|true\nCC-200|modified|amount|72000.00|80000.00

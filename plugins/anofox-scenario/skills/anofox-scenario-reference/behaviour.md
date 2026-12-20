@@ -110,10 +110,29 @@ SELECT view_name, sql FROM duckdb_views() WHERE NOT internal;
 
 ## USE
 
-`USE alias` makes the scenario the default database. The `scenario_*` functions then look for
-their registry there and find nothing: `scenario_list()` returns no rows and other calls fail
-with `Scenario '…' not found`. Prefer `alias.t`; after a `USE alias`, `USE memory` (or the
-file's stem) before calling a scenario function.
+`USE alias` (or `USE SCENARIO alias`) makes the scenario the default database for unqualified
+table names (`SELECT * FROM demand`). Host catalog unwrapping (`ResolveHostCatalog`) ensures
+that `SHOW SCENARIOS`, `DIFF SCENARIO`, `PREVIEW MERGE SCENARIO`, `MERGE SCENARIO`, and all
+`scenario_*()` functions still resolve the underlying host registry and continue working
+while `USE` is active. Run `USE memory` (or the host file's stem) when you want unqualified
+table names to refer to the real base tables again.
+
+## SQL syntax, zero-ATTACH reads & `WHAT IF`
+
+- **Autocommit `CREATE SCENARIO ... ATTACH`:** non-attach `CREATE SCENARIO` runs in the
+  caller's transaction (`ROLLBACK` removes it), while `CREATE SCENARIO s ATTACH`
+  (`scenario_create_attach`) requires autocommit (`CREATE SCENARIO ... ATTACH requires autocommit`).
+- **Zero-ATTACH reads (`AT (SCENARIO => ...)` / `scenario_table`):** if the scenario is
+  already attached on the host, reads take the attached `ScenarioCatalog` fast path (parallel
+  hashed suppression and index point lookups); otherwise they run read-only over the merged
+  relation (or rewritten host view).
+- **Ephemeral `WHAT IF` (`scenario_what_if`):** `INSERT`, `UPDATE`, and `DELETE` statements
+  rewrite at bind time into pure algebraic CTEs with `COALESCE(..., false)` NULL-safe
+  predicates and zero writes to `__anofox_scenario`, so they work over read-only hosts,
+  views, DuckLake, and Parquet files (`'prices.parquet'`). Constructs requiring persistent
+  storage or multi-table joins (`UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... ON CONFLICT`
+  / `OR REPLACE` / `OR IGNORE` / `BY NAME` / `DEFAULT VALUES`, `MERGE INTO`, `RETURNING`, DML
+  `WITH` CTEs, DDL) fail with `; use a persistent scenario (CREATE SCENARIO) instead`.
 
 ## Which scenarios changed what
 

@@ -51,12 +51,20 @@ Decide these first; changing them later means new scenarios.
 
 ## Critical gotchas
 
-- **Create, then attach.** `scenario_create` only registers. Reading and writing needs
-  `ATTACH 'optimistic' AS opt (TYPE scenario)`; the string is the scenario name, not a file.
-- **Always qualify with the alias.** `opt.demand` is the scenario's view; plain `demand` is
-  the real table. Avoid `USE opt`: the `scenario_*` functions then find no scenarios.
-- **Views:** `opt.my_view` evaluates a host view against the scenario, unless the view names
-  the catalog (`mydb.main.demand`): then it silently reads the real table.
+- **SQL syntax vs. backing functions:** on DuckDB 2.0+, enable the grammar with
+  `SET active_grammar_extensions = ['scenario'];` (or `SET current_dialect = 'scenario';`) to
+  use `CREATE SCENARIO ... ATTACH`, `COMPARE SCENARIOS`, `AT (SCENARIO => ...)`, `IN SCENARIO`,
+  and `WHAT IF`. On DuckDB 1.5.6, use `scenario_create_attach`, `scenario_table`,
+  `scenario_compare`, `scenario_eval`, and `scenario_what_if` directly.
+- **Create, then attach (or `ATTACH` at creation):** `scenario_create` only registers;
+  `CREATE SCENARIO s ATTACH` (`scenario_create_attach`) registers and attaches in one
+  autocommit step (`CREATE SCENARIO ... ATTACH requires autocommit`).
+- **Qualifying vs. `USE SCENARIO`:** `opt.demand` is the scenario's table; plain `demand` is
+  the real table. `USE SCENARIO opt` (or `USE opt`) resolves unqualified tables to `opt` while
+  still letting `SHOW SCENARIOS`, `DIFF SCENARIO`, `MERGE SCENARIO`, and `scenario_*()` find the
+  host registry; `USE memory` (or your host db) switches unqualified tables back.
+- **Views:** `opt.my_view` (and `my_view AT (SCENARIO => 'opt')`) evaluates a host view against
+  the scenario, unless the view names the catalog (`mydb.main.demand`): then it reads the real table.
 - **No DDL inside a scenario** (`DDL operations are not permitted in scenarios`): keep helper
   tables in `main` or `TEMP`.
 - **Direction of the 3-argument diff:** `scenario_diff(a, b, 'table')`: `old_value` from `a`,
@@ -208,6 +216,39 @@ CALL scenario_drop('optimistic_promo');
 DETACH mod;
 CALL scenario_drop('moderate');
 ```
+
+### 8. Zero-ATTACH reads, `COMPARE SCENARIOS` & inline `WHAT IF` (DuckDB 2.0+)
+
+With `SET active_grammar_extensions = ['scenario'];`, read unattached scenarios (`AT (SCENARIO => ...)`
+or `IN SCENARIO`), fan out queries (`COMPARE SCENARIOS`), or test ephemeral changes with zero
+registry writes (`WHAT IF`):
+
+```sql
+SET active_grammar_extensions = ['scenario'];
+
+-- Create & attach in one autocommit step, then detach
+CREATE SCENARIO upside COMMENT 'US +15%' ATTACH AS up;
+UPDATE up.demand SET qty = qty * 1.15 WHERE region = 'US';
+DETACH SCENARIO up;
+
+-- Read without ATTACH, or compare scenarios in one query
+SELECT * FROM demand AT (SCENARIO => 'upside') WHERE region = 'US' ORDER BY sku, month;
+IN SCENARIO upside SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region;
+PIVOT (
+    COMPARE SCENARIOS (main, upside, optimistic) AS (
+        SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region
+    )
+) ON scenario USING sum(total_qty) ORDER BY region;
+
+-- Ephemeral what-if (no writes to __anofox_scenario; works on read-only hosts & Parquet)
+WHAT IF (UPDATE demand SET qty = qty * 0.9 WHERE region = 'EU')
+COMPARE (SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region);
+
+DROP SCENARIO upside;
+```
+
+On DuckDB 1.5.6, call `scenario_create_attach`, `scenario_table`, `scenario_eval`,
+`scenario_compare`, and `scenario_what_if` directly.
 
 Scenarios live inside the database file (`__anofox_scenario` schema): they survive a restart
 and travel with the `.duckdb` file. Re-`ATTACH` them in each new session. Python and sharing:

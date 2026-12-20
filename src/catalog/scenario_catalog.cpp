@@ -8,6 +8,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -188,6 +189,14 @@ Catalog &ScenarioCatalog::GetHostCatalog(ClientContext &context) {
 		    scenario_name, host_catalog_name);
 	}
 	return *host;
+}
+
+Catalog &ScenarioCatalog::ResolveHostCatalog(ClientContext &context) {
+	auto &catalog = Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	if (catalog.GetCatalogType() == "scenario") {
+		return catalog.Cast<ScenarioCatalog>().GetHostCatalog(context);
+	}
+	return catalog;
 }
 
 Catalog &ScenarioCatalog::GetBaseCatalog(ClientContext &context) {

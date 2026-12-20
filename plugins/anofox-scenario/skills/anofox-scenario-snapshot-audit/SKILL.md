@@ -42,6 +42,11 @@ Decide before creating anything:
 
 ## Critical gotchas
 
+- **SQL syntax (DuckDB 2.0+):** after `SET active_grammar_extensions = ['scenario'];` (or
+  `SET current_dialect = 'scenario';`), you can write `CREATE MATERIALIZED SCENARIO`,
+  `FREEZE`/`UNFREEZE SCENARIO`, `ALTER SCENARIO ... FREEZE|UNFREEZE|ADD KEYS (...)`,
+  `SHOW SCENARIOS`, `DIFF SCENARIO <a> AGAINST <b> ON <table>`, and
+  `MERGE SCENARIO ... SNAPSHOT ... SCHEMA ...` directly.
 - **A default (delta) scenario is not a snapshot.** It reads the live base for every row it
   did not change, frozen or not.
 - **Freezing is a switch, not a seal.** `scenario_unfreeze` reverses it (not for a merged
@@ -256,3 +261,25 @@ SELECT macro_name, change_type FROM scenario_diff_macros('map_v1_pinned', 'main'
 - Rollback: diff the snapshot against the base, then replay its definitions
   (`CREATE OR REPLACE MACRO ...`) and rows in a new scenario, review and merge it.
 - Keep snapshots while runs may use them; `scenario_drop` removes one for good.
+
+## Snapshot & audit SQL syntax (DuckDB 2.0+)
+
+```sql
+-- doc-snippets: new session
+SET active_grammar_extensions = ['scenario'];
+CREATE TABLE budget (cost_center VARCHAR PRIMARY KEY, amount DECIMAL(12,2));
+INSERT INTO budget VALUES ('CC-100', 50000), ('CC-200', 72000);
+
+CREATE MATERIALIZED SCENARIO q2_approved COMMENT 'signed off';
+FREEZE SCENARIO q2_approved;
+
+-- Base moves on; diff approved snapshot vs live base
+UPDATE budget SET amount = 80000 WHERE cost_center = 'CC-200';
+SELECT name, mode, frozen FROM (SHOW SCENARIOS);
+SELECT * FROM (DIFF SCENARIO q2_approved AGAINST main ON budget);
+
+-- Unfreeze / alter via ALTER SCENARIO, or drop if needed
+ALTER SCENARIO q2_approved UNFREEZE;
+ALTER SCENARIO q2_approved FREEZE;
+DROP SCENARIO q2_approved;
+```

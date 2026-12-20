@@ -6,11 +6,14 @@
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -43,7 +46,7 @@ void ValidateScenarioName(const string &name) {
 }
 
 Catalog &GetHostCatalog(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioCatalog::ResolveHostCatalog(context);
 }
 
 struct LifecycleBindData : public TableFunctionData {
@@ -61,6 +64,10 @@ struct LifecycleBindData : public TableFunctionData {
 	//! materialized snapshots of scenario_merge (snapshot :=): copy only the
 	//! tables and macros of these base schemas (empty = all)
 	vector<string> only_schemas;
+	//! scenario_create_attach: attached catalog alias (empty = scenario name)
+	string alias;
+	//! scenario_drop: return false instead of throwing when scenario is missing
+	bool if_exists = false;
 };
 
 struct LifecycleGlobalState : public GlobalTableFunctionState {
@@ -155,6 +162,10 @@ unique_ptr<FunctionData> LifecycleBind(TableFunctionBindInput &input, vector<Log
 			result->base_catalog = param.second.GetValue<string>();
 		} else if (param.first == "key_columns") {
 			ParseKeyColumnsParam(param.second, result->key_columns);
+		} else if (param.first == "alias") {
+			result->alias = param.second.GetValue<string>();
+		} else if (param.first == "if_exists") {
+			result->if_exists = BooleanValue::Get(param.second);
 		}
 	}
 	if (!result->base_catalog.empty() && (result->mode == "materialized" || !result->from_scenario.empty())) {
@@ -189,6 +200,22 @@ void LifecycleExecute(ClientContext &context, TableFunctionInput &data, DataChun
 	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
 	VERB(context, bind_data);
 	output.data[0].SetValue(0, Value::BOOLEAN(true));
+	output.SetChildCardinality(1);
+	state.done = true;
+}
+
+//! Run a boolean-returning verb once, emitting its boolean result.
+template <bool (*VERB)(ClientContext &, const LifecycleBindData &)>
+void LifecycleExecuteResult(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LifecycleGlobalState>();
+	if (state.done) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	auto &bind_data = data.bind_data->Cast<LifecycleBindData>();
+	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
+	bool result = VERB(context, bind_data);
+	output.data[0].SetValue(0, Value::BOOLEAN(result));
 	output.SetChildCardinality(1);
 	state.done = true;
 }
@@ -452,10 +479,13 @@ void DropDeltaTables(ClientContext &context, Catalog &host_catalog, int64_t scen
 	}
 }
 
-void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data) {
+bool ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data) {
 	auto &host_catalog = GetHostCatalog(context);
 	auto entry = ScenarioRegistry::Lookup(context, host_catalog, bind_data.name);
 	if (!entry) {
+		if (bind_data.if_exists) {
+			return false;
+		}
 		throw InvalidInputException("Scenario '%s' not found", dc::Str(bind_data.name));
 	}
 	ThrowIfAttached(context, bind_data.name);
@@ -470,6 +500,35 @@ void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data
 	ScenarioMacros::DeleteAll(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::DeleteDeclaredKeys(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::Delete(context, host_catalog, entry->scenario_id);
+	return true;
+}
+
+void ScenarioCreateAttachExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LifecycleGlobalState>();
+	if (state.done) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw TransactionException(
+		    "CREATE SCENARIO ... ATTACH requires autocommit (run outside an explicit transaction)");
+	}
+	auto &bind_data = data.bind_data->Cast<LifecycleBindData>();
+	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
+	ScenarioCreateVerb(context, bind_data);
+
+	AttachInfo attach_info;
+	attach_info.path = bind_data.name;
+	const string &alias = bind_data.alias.empty() ? bind_data.name : bind_data.alias;
+	attach_info.name = dc::Ident(alias);
+	attach_info.options["type"] = Value("scenario");
+
+	AttachOptions attach_options(attach_info.options, DBConfig::GetConfig(context).options.access_mode);
+	DatabaseManager::Get(context).AttachDatabase(context, attach_info, attach_options);
+
+	output.data[0].SetValue(0, Value::BOOLEAN(true));
+	output.SetChildCardinality(1);
+	state.done = true;
 }
 
 void ScenarioFreezeVerb(ClientContext &context, const LifecycleBindData &bind_data) {
@@ -679,14 +738,18 @@ void ScenarioListExecute(ClientContext &context, TableFunctionInput &data, DataC
 	output.SetChildCardinality(count);
 }
 
-TableFunctionSet MakeVerbSet(const string &name, table_function_t function, bool is_create) {
+TableFunctionSet MakeVerbSet(const string &name, table_function_t function, bool is_create,
+                               bool with_alias = false) {
 	TableFunctionSet set(dc::FunctionName(name));
-	auto add_create_parameters = [](TableFunction &fn) {
+	auto add_create_parameters = [with_alias](TableFunction &fn) {
 		dc::AddNamedParameter(fn, "mode", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "from_scenario", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "base", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "key_columns",
 		                      LogicalType::MAP(LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)));
+		if (with_alias) {
+			dc::AddNamedParameter(fn, "alias", LogicalType::VARCHAR);
+		}
 	};
 	TableFunction one_arg({LogicalType::VARCHAR}, function, LifecycleBindWrapper, LifecycleInit);
 	dc::NameParameters(one_arg, {"scenario"});
@@ -782,10 +845,37 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		    {LogicalType::VARCHAR, LogicalType::VARCHAR}));
 		loader.RegisterFunction(std::move(info));
 	}
-	RegisterVerb(loader, MakeVerbSet("scenario_drop", LifecycleExecute<ScenarioDropVerb>, false),
-	             "Remove a scenario and its delta or materialized tables. Refuses while the scenario is "
-	             "attached or while branches of it still exist.",
-	             "CALL scenario_drop('price_increase_eu');");
+	{
+		CreateTableFunctionInfo info(MakeVerbSet(
+		    "scenario_create_attach", DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, ScenarioCreateAttachExecute), true, true));
+		const string create_attach_doc =
+		    "Register a scenario and immediately attach it in the current session (autocommit-only). Accepts the "
+		    "same options as scenario_create plus alias to choose the attached catalog name.";
+		info.descriptions.push_back(ScenarioDoc(
+		    create_attach_doc, {"CALL scenario_create_attach('optimistic', alias := 'opt');"},
+		    {"scenario", "alias", "key_columns", "base", "from_scenario", "mode"}, {LogicalType::VARCHAR}));
+		info.descriptions.push_back(ScenarioDoc(
+		    create_attach_doc,
+		    {"CALL scenario_create_attach('price_increase', 'Analyzing 10% price increase', alias := 'pi');"},
+		    {"scenario", "description", "alias", "key_columns", "base", "from_scenario", "mode"},
+		    {LogicalType::VARCHAR, LogicalType::VARCHAR}));
+		loader.RegisterFunction(std::move(info));
+	}
+	{
+		TableFunction drop_fn("scenario_drop", {LogicalType::VARCHAR},
+		                      DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, LifecycleExecuteResult<ScenarioDropVerb>),
+		                      LifecycleBindWrapper, LifecycleInit);
+		dc::NameParameters(drop_fn, {"scenario"});
+		dc::AddNamedParameter(drop_fn, "if_exists", LogicalType::BOOLEAN);
+		CreateTableFunctionInfo info(std::move(drop_fn));
+		info.descriptions.push_back(ScenarioDoc(
+		    "Remove a scenario and its delta or materialized tables. Returns false instead of throwing when "
+		    "if_exists := true and the scenario does not exist; still refuses while attached or while branches "
+		    "still exist.",
+		    {"CALL scenario_drop('price_increase_eu');", "CALL scenario_drop('price_increase_eu', if_exists := true);"},
+		    {"scenario", "if_exists"}, {LogicalType::VARCHAR}));
+		loader.RegisterFunction(std::move(info));
+	}
 	RegisterVerb(loader, MakeVerbSet("scenario_freeze", LifecycleExecute<ScenarioFreezeVerb>, false),
 	             "Reject writes to a scenario while leaving reads working; a frozen materialized scenario "
 	             "is a snapshot.",

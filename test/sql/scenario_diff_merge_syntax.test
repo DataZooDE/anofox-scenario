@@ -1,0 +1,441 @@
+# name: test/sql/scenario_diff_merge_syntax.test
+# description: R3: Composable DIFF SCENARIO, PREVIEW MERGE SCENARIO, MERGE SCENARIO, and MERGE INTO non-collision
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+# --- base setup ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE forecast (id INTEGER PRIMARY KEY, region VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO forecast VALUES (1, 'EU', 100), (2, 'US', 200), (3, 'APAC', 300);
+
+statement ok
+CREATE SCHEMA analytics;
+
+statement ok
+CREATE TABLE analytics.events (id INTEGER PRIMARY KEY, kind VARCHAR);
+
+statement ok
+INSERT INTO analytics.events VALUES (1, 'click');
+
+statement ok
+CREATE TABLE "a.b" (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO "a.b" VALUES (1, 'dot');
+
+statement ok
+CREATE SCHEMA "my.schema";
+
+statement ok
+CREATE TABLE "my.schema"."t.1" (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO "my.schema"."t.1" VALUES (1, 'both');
+
+statement ok
+CREATE MACRO norm(x) AS upper(trim(x));
+
+statement ok
+CREATE MACRO label(x) AS 'L:' || norm(x);
+
+# --- mutate scenarios s1 and branch s2 -----------------------------------------
+
+statement ok
+CREATE SCENARIO s1 ATTACH;
+
+statement ok
+UPDATE s1.forecast SET qty = 220 WHERE id = 2;
+
+statement ok
+INSERT INTO s1.forecast VALUES (10, 'LATAM', 500);
+
+statement ok
+DELETE FROM s1.forecast WHERE id = 3;
+
+statement ok
+INSERT INTO s1.analytics.events VALUES (2, 'buy');
+
+statement ok
+UPDATE s1."a.b" SET v = 'dot2' WHERE id = 1;
+
+statement ok
+DELETE FROM s1."my.schema"."t.1" WHERE id = 1;
+
+statement ok
+CREATE OR REPLACE MACRO s1.norm(x) AS lower(trim(x));
+
+statement ok
+CREATE MACRO s1.extra(x) AS x || '!';
+
+statement ok
+CREATE SCENARIO s2 FROM s1 ATTACH;
+
+statement ok
+UPDATE s2.forecast SET qty = 999 WHERE id = 1;
+
+statement ok
+CREATE OR REPLACE MACRO s2.extra(x) AS x || '?';
+
+# --- composable DIFF SCENARIO summary & table forms ----------------------------
+
+query TIII
+SELECT table_name, rows_added, rows_modified, rows_removed
+FROM (DIFF SCENARIO s1)
+ORDER BY table_name;
+----
+"a.b"	0	1	0
+"my.schema"."t.1"	0	0	1
+analytics.events	1	0	0
+forecast	1	1	1
+
+query I
+WITH d AS (DIFF SCENARIO s1) SELECT sum(rows_added) FROM d;
+----
+2
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO s1 ON forecast)
+WHERE change_type = 'modified'
+ORDER BY id;
+----
+2	modified	qty	200	220
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO main AGAINST s1 ON forecast)
+ORDER BY change_type, id, column_name;
+----
+10	added	NULL	NULL	NULL
+2	modified	qty	200	220
+3	removed	NULL	NULL	NULL
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO main TO s1 ON forecast)
+ORDER BY change_type, id, column_name;
+----
+10	added	NULL	NULL	NULL
+2	modified	qty	200	220
+3	removed	NULL	NULL	NULL
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO s1 VS s2 ON forecast)
+ORDER BY id;
+----
+1	modified	qty	100	999
+
+# case-insensitive MAIN keyword in 3-arg DIFF SCENARIO
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO MAIN AGAINST s1 ON forecast)
+ORDER BY change_type, id, column_name;
+----
+10	added	NULL	NULL	NULL
+2	modified	qty	200	220
+3	removed	NULL	NULL	NULL
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value
+FROM (DIFF SCENARIO s1 AGAINST MAIN ON forecast)
+ORDER BY change_type, id, column_name;
+----
+3	added	NULL	NULL	NULL
+2	modified	qty	220	200
+10	removed	NULL	NULL	NULL
+
+# dotted and schema-qualified tables
+query IT
+SELECT id, change_type FROM (DIFF SCENARIO s1 ON analytics.events) ORDER BY id;
+----
+2	added
+
+query IT
+SELECT id, change_type FROM (DIFF SCENARIO main VS s1 ON analytics.events) ORDER BY id;
+----
+2	added
+
+query IT
+SELECT id, change_type FROM (DIFF SCENARIO s1 ON "a.b") ORDER BY id;
+----
+1	modified
+
+query IT
+SELECT id, change_type FROM (DIFF SCENARIO s1 ON "my.schema"."t.1") ORDER BY id;
+----
+1	removed
+
+# catalog qualifiers rejected
+statement error
+SELECT * FROM (DIFF SCENARIO s1 ON memory.main.forecast);
+----
+<REGEX>:.*Catalog qualifiers are not permitted.*
+
+# --- composable DIFF SCENARIO ... MACROS ---------------------------------------
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO s1 MACROS) ORDER BY macro_name;
+----
+extra	added
+norm	modified
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO main AGAINST s1 MACROS) ORDER BY macro_name;
+----
+extra	added
+norm	modified
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO s1 TO s2 MACROS) ORDER BY macro_name;
+----
+extra	modified
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO s1 VS s2 MACROS) ORDER BY macro_name;
+----
+extra	modified
+
+# --- composable PREVIEW MERGE SCENARIO -----------------------------------------
+
+query TTTT
+SELECT table_name, key, action, conflict
+FROM (PREVIEW MERGE SCENARIO s2)
+ORDER BY table_name NULLS LAST, key;
+----
+"a.b"	1	update	false
+"my.schema"."t.1"	1	delete	false
+analytics.events	2	insert	false
+forecast	1	update	false
+forecast	10	insert	false
+forecast	2	update	false
+forecast	3	delete	false
+NULL	extra	create macro	false
+NULL	norm	replace macro	false
+
+query I
+WITH p AS (PREVIEW MERGE SCENARIO s2) SELECT count(*) FROM p WHERE NOT conflict;
+----
+9
+
+statement ok
+DETACH SCENARIO s2;
+
+statement ok
+DROP SCENARIO s2;
+
+statement ok
+DETACH SCENARIO s1;
+
+statement ok
+DROP SCENARIO s1;
+
+# --- MERGE SCENARIO with ON CONFLICT and SNAPSHOT ... SCHEMA ... ---------------
+
+statement ok
+CREATE SCENARIO s_abort ATTACH;
+
+statement ok
+UPDATE s_abort.forecast SET qty = 111 WHERE id = 1;
+
+statement ok
+DETACH SCENARIO s_abort;
+
+# base changes underneath -> conflict
+statement ok
+UPDATE forecast SET region = 'EU-WEST' WHERE id = 1;
+
+statement error
+MERGE SCENARIO s_abort;
+----
+<REGEX>:.*the base changed underneath it.*
+
+query IIII
+MERGE SCENARIO s_abort ON CONFLICT THEIRS;
+----
+0	0	1	0
+
+query TI
+SELECT region, qty FROM forecast WHERE id = 1;
+----
+EU-WEST	100
+
+statement ok
+DROP SCENARIO s_abort;
+
+statement ok
+CREATE SCENARIO s_ours ATTACH;
+
+statement ok
+UPDATE s_ours.forecast SET qty = 112 WHERE id = 1;
+
+statement ok
+DETACH SCENARIO s_ours;
+
+statement ok
+UPDATE forecast SET region = 'EU-NORTH' WHERE id = 1;
+
+query IIII
+MERGE SCENARIO s_ours ON CONFLICT OURS;
+----
+1	1	1	0
+
+query TI
+SELECT region, qty FROM forecast WHERE id = 1;
+----
+EU-WEST	112
+
+statement ok
+DROP SCENARIO s_ours;
+
+# SNAPSHOT & SNAPSHOT ... SCHEMA ...
+statement ok
+CREATE SCHEMA mapping;
+
+statement ok
+CREATE TABLE mapping.uom (src VARCHAR PRIMARY KEY, iso VARCHAR);
+
+statement ok
+INSERT INTO mapping.uom VALUES ('ST', 'PCE');
+
+statement ok
+CREATE SCENARIO s_map ATTACH;
+
+statement ok
+INSERT INTO s_map.mapping.uom VALUES ('KG', 'KGM');
+
+statement ok
+INSERT INTO s_map.forecast VALUES (20, 'ME', 400);
+
+statement ok
+DETACH SCENARIO s_map;
+
+query IIII
+MERGE SCENARIO s_map ON CONFLICT OURS SNAPSHOT v_map SCHEMA mapping;
+----
+2	2	0	0
+
+query TT
+SELECT mode, frozen FROM (SHOW SCENARIOS) WHERE name = 'v_map';
+----
+materialized	true
+
+statement ok
+ATTACH SCENARIO v_map AS vm READ ONLY;
+
+query I
+SELECT count(*) FROM vm.mapping.uom;
+----
+2
+
+statement error
+SELECT count(*) FROM vm.forecast;
+----
+<REGEX>:.*forecast.*
+
+statement ok
+DETACH SCENARIO vm;
+
+statement ok
+DROP SCENARIO v_map;
+
+statement ok
+DROP SCENARIO s_map;
+
+# duplicate MERGE SCENARIO options rejected
+statement ok
+CREATE SCENARIO s_dup;
+
+statement error
+MERGE SCENARIO s_dup ON CONFLICT OURS ON CONFLICT THEIRS;
+----
+<REGEX>:.*ON CONFLICT.*
+
+statement error
+MERGE SCENARIO s_dup SNAPSHOT a SNAPSHOT b;
+----
+<REGEX>:.*SNAPSHOT.*
+
+statement ok
+DROP SCENARIO s_dup;
+
+# --- zero collision with DuckDB MERGE INTO (including table named scenario) ----
+
+statement ok
+CREATE TABLE target (id INTEGER PRIMARY KEY, qty INTEGER);
+
+statement ok
+INSERT INTO target VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE TABLE src (id INTEGER PRIMARY KEY, qty INTEGER);
+
+statement ok
+INSERT INTO src VALUES (2, 200), (3, 300);
+
+statement ok
+MERGE INTO target USING src ON target.id = src.id
+WHEN MATCHED THEN UPDATE SET qty = src.qty
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.qty);
+
+query II
+SELECT id, qty FROM target ORDER BY id;
+----
+1	10
+2	200
+3	300
+
+statement ok
+CREATE TABLE scenario (id INTEGER PRIMARY KEY, val VARCHAR);
+
+statement ok
+INSERT INTO scenario VALUES (1, 'a');
+
+statement ok
+CREATE TABLE s_src (id INTEGER PRIMARY KEY, val VARCHAR);
+
+statement ok
+INSERT INTO s_src VALUES (1, 'b'), (2, 'c');
+
+statement ok
+MERGE INTO scenario USING s_src ON scenario.id = s_src.id
+WHEN MATCHED THEN UPDATE SET val = s_src.val
+WHEN NOT MATCHED THEN INSERT VALUES (s_src.id, s_src.val);
+
+query IT
+SELECT id, val FROM scenario ORDER BY id;
+----
+1	b
+2	c
+
+# also verify MERGE INTO under current_dialect = 'scenario'
+statement ok
+SET active_grammar_extensions = [];
+
+statement ok
+SET current_dialect = 'scenario';
+
+statement ok
+INSERT INTO s_src VALUES (3, 'd');
+
+statement ok
+MERGE INTO scenario USING s_src ON scenario.id = s_src.id
+WHEN MATCHED THEN UPDATE SET val = s_src.val
+WHEN NOT MATCHED THEN INSERT VALUES (s_src.id, s_src.val);
+
+query IT
+SELECT id, val FROM scenario ORDER BY id;
+----
+1	b
+2	c
+3	d
+
+statement ok
+RESET current_dialect;
