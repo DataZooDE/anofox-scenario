@@ -17,16 +17,9 @@ static unique_ptr<Catalog> ScenarioAttach(optional_ptr<StorageExtensionInfo> sto
 	// connections opened before the extension was loaded get the client
 	// state here (see ScenarioConnectionCallback)
 	ScenarioClientState::Get(context);
-	// The scenario registry lives in the session's default database. This is
-	// the database scenario_create ran against (documented Phase 1 scoping).
-	const string host_catalog_name = dc::Str(DatabaseManager::GetDefaultDatabase(context));
-	auto &host_catalog = Catalog::GetCatalog(context, dc::Ident(host_catalog_name));
-	if (host_catalog.GetCatalogType() == "scenario") {
-		throw InvalidInputException(
-		    "Cannot attach scenario '%s': the current default database '%s' is itself a scenario. "
-		    "Switch back to the base database first (USE <database>)",
-		    scenario_name, host_catalog_name);
-	}
+	// The scenario registry lives in the host database (unwrap when USE <scenario> is active).
+	auto &host_catalog = ScenarioCatalog::ResolveHostCatalog(context);
+	const string host_catalog_name = dc::Str(host_catalog.GetName());
 
 	auto entry = ScenarioRegistry::Lookup(context, host_catalog, scenario_name);
 	if (!entry) {

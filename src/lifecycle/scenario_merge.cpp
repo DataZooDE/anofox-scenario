@@ -16,6 +16,7 @@
 
 #include "lifecycle/scenario_lifecycle.hpp"
 
+#include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
 #include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_dml.hpp"
@@ -70,7 +71,7 @@ string QML(const T &value) {
 }
 
 Catalog &MergeHostCatalog(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioCatalog::ResolveHostCatalog(context);
 }
 
 //! Enumerate (delta table name, logical table name) pairs of a scenario

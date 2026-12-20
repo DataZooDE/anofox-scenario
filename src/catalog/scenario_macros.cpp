@@ -1,6 +1,7 @@
 #include "catalog/scenario_macros.hpp"
 
 #include "anofox_scenario_banner.hpp"
+#include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_compat.hpp"
 #include "duckdb_compat/sql_ast.hpp"
 #include "catalog/scenario_delta.hpp"
@@ -223,7 +224,7 @@ string MacroTypeName(const string &kind) {
 }
 
 Catalog &HostCatalog(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioCatalog::ResolveHostCatalog(context);
 }
 
 } // namespace

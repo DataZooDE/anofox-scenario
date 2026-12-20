@@ -12,6 +12,7 @@
 
 #include "lifecycle/scenario_lifecycle.hpp"
 
+#include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -163,7 +164,7 @@ void ScenarioMigrateExecute(ClientContext &context, TableFunctionInput &data, Da
 		return;
 	}
 	state.done = true;
-	auto &host = Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	auto &host = ScenarioCatalog::ResolveHostCatalog(context);
 	// refused even with nothing to migrate, like every changing verb (#66)
 	if (host.GetAttached().IsReadOnly()) {
 		throw InvalidInputException("Cannot migrate scenarios: the host database '%s' is attached in read-only mode",

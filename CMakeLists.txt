@@ -28,6 +28,12 @@ endif()
 if(EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/execution/operator/schema/physical_create_trigger.hpp")
   add_definitions(-DDUCKDB_COMPAT_CREATE_TRIGGER)
 endif()
+if(EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/parser/grammar_extension.hpp"
+   AND EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/parser/peg/dialect_extension.hpp")
+  add_definitions(-DANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1)
+else()
+  add_definitions(-DANOFOX_SCENARIO_HAS_PEG_GRAMMAR=0)
+endif()
 
 # Add PostHog telemetry library (requires OpenSSL, not available for WASM/MinGW/cross-compile)
 set(TELEMETRY_SUPPORTED TRUE)
@@ -103,10 +109,12 @@ set(EXTENSION_SOURCES
     src/catalog/scenario_merge_into.cpp
     src/catalog/scenario_transaction.cpp
     src/catalog/scenario_storage_extension.cpp
+    src/catalog/scenario_grammar.cpp
     src/lifecycle/scenario_lifecycle.cpp
     src/lifecycle/scenario_diff.cpp
     src/lifecycle/scenario_migrate.cpp
     src/lifecycle/scenario_merge.cpp
+    src/lifecycle/scenario_syntax.cpp
 )
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

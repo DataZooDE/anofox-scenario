@@ -1,9 +1,11 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "anofox_scenario_extension.hpp"
+#include "catalog/scenario_grammar.hpp"
 #include "catalog/scenario_storage_extension.hpp"
 #include "lifecycle/scenario_diff.hpp"
 #include "lifecycle/scenario_lifecycle.hpp"
+#include "lifecycle/scenario_syntax.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/config.hpp"
@@ -64,6 +66,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScenarioMigrate::RegisterFunctions(loader);
 	// scenario_merge_preview + CALL scenario_merge (merge-back)
 	ScenarioMergeBack::RegisterFunctions(loader);
+	// Backing table functions (scenario_table, scenario_compare, scenario_eval, scenario_what_if)
+	ScenarioSyntax::RegisterFunctions(loader);
+	// DuckDB 2.0 PEG grammar & dialect extension ('scenario')
+	ScenarioGrammar::Register(loader);
 
 	// Merge-on-read tuning: up to this many updated/deleted keys, base rows
 	// are matched against an in-memory hash set of those keys (lock-free,

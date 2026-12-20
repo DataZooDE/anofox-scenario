@@ -271,6 +271,7 @@ def run_sql(sql_text, timeout=120, exts=(), ext_dir=None):
             "LOAD %s;" % sql_str(EXTENSION_FILE),
             "SET allowed_directories = [%s];" % sql_str(tmp_dir + os.sep),
             "SET enable_external_access = false;",
+            "SET allowed_configs = ['active_grammar_extensions', 'current_dialect'];",
             "SET lock_configuration = true;",
         ]
         try:

@@ -11,6 +11,7 @@
 
 #include "lifecycle/scenario_diff.hpp"
 
+#include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -39,38 +40,29 @@ string QL(const string &value) {
 }
 
 Catalog &GetHostCatalogForDiff(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioDiff::GetHostCatalog(context);
 }
-
-//! Fully-qualified physical names for the diff SQL
-struct DiffTarget {
-	string delta_name; // host.__anofox_scenario.s<id>_delta_<t>
-	string base_name;  // host.main.<t> or host.__anofox_scenario.s<mat>_mat_<t>
-	//! " AT (TIMESTAMP => ...)" pinning a versioned (DuckLake) base to the
-	//! scenario's creation time, like the scan and merge-back; else empty
-	string base_at;
-	//! The scenario's origin table in its base catalog (not a mat copy):
-	//! what the 3-arg diff's 'main' side reads, pinned by origin_at
-	string origin_name;
-	string origin_at;
-	string base_catalog_name; // the scenario's base := catalog (empty = host)
-	vector<string> pk_columns;
-	vector<string> payload_columns;
-	//! Keyless table (bag delta with _count): every column is the identity
-	//! (pk_columns), payload_columns is empty, and changes are net I/D counts
-	bool keyless = false;
-	//! Keyless multiplicity per delta row: the _count column, or 1 for a
-	//! pre-v0.4.1 delta not yet upgraded (each old row is one inserted copy)
-	string count_expr = "_count";
-};
 
 //! FROM-clause reference to the base side under an alias (AT follows the alias)
 string BaseFrom(const DiffTarget &target, const string &alias) {
 	return target.base_name + " AS " + alias + target.base_at;
 }
 
-//! SQL list of quoted columns with an optional alias prefix ("d.")
-string ColumnList(const vector<string> &columns, const string &prefix = "") {
+//! One row per copy of a keyless delta's rows with the given op (_count
+//! multiplicity expanded)
+string ExpandedDeltaRows(const DiffTarget &target, const char *op) {
+	auto cols = ScenarioDiff::ColumnList(target.pk_columns);
+	return "SELECT " + cols + " FROM (SELECT " + cols + ", unnest(range(" + target.count_expr + ")) AS __anofox_copy FROM " +
+	       target.delta_name + " WHERE _op = '" + op + "')";
+}
+
+} // namespace
+
+Catalog &ScenarioDiff::GetHostCatalog(ClientContext &context) {
+	return ScenarioCatalog::ResolveHostCatalog(context);
+}
+
+string ScenarioDiff::ColumnList(const vector<string> &columns, const string &prefix) {
 	string list;
 	for (auto &col : columns) {
 		list += (list.empty() ? "" : ", ") + prefix + Q(col);
@@ -78,16 +70,9 @@ string ColumnList(const vector<string> &columns, const string &prefix = "") {
 	return list;
 }
 
-//! One row per copy of a keyless delta's rows with the given op (_count
-//! multiplicity expanded)
-string ExpandedDeltaRows(const DiffTarget &target, const char *op) {
-	auto cols = ColumnList(target.pk_columns);
-	return "SELECT " + cols + " FROM (SELECT " + cols + ", unnest(range(" + target.count_expr + ")) AS __anofox_copy FROM " +
-	       target.delta_name + " WHERE _op = '" + op + "')";
-}
-
-DiffTarget ResolveDiffTarget(ClientContext &context, const string &scenario_name, const string &table_name_p) {
-	auto &host_catalog = GetHostCatalogForDiff(context);
+DiffTarget ScenarioDiff::ResolveTarget(ClientContext &context, const string &scenario_name,
+                                       const string &table_name_p) {
+	auto &host_catalog = GetHostCatalog(context);
 	auto entry = ScenarioRegistry::Lookup(context, host_catalog, scenario_name);
 	if (!entry) {
 		throw InvalidInputException("Scenario '%s' not found", scenario_name);
@@ -197,6 +182,7 @@ DiffTarget ResolveDiffTarget(ClientContext &context, const string &scenario_name
 	}
 	unordered_set<idx_t> pk_set(pk_columns.begin(), pk_columns.end());
 	for (auto &col : base_entry->GetColumns().Logical()) {
+		target.all_columns.push_back(dc::Str(col.Name()));
 		if (target.keyless || pk_set.find(col.Logical().index) != pk_set.end()) {
 			target.pk_columns.push_back(dc::Str(col.Name()));
 		} else {
@@ -209,9 +195,9 @@ DiffTarget ResolveDiffTarget(ClientContext &context, const string &scenario_name
 //! SQL of the merged relation of one diff side: 'main' = the scenario
 //! side's origin table (pinned to its snapshot for versioned bases, live
 //! otherwise); else the scenario's merged state (base source + delta overlay)
-string MergedRelationSQL(ClientContext &context, const string &side, const string &table_name,
-                         const DiffTarget &shape) {
-	if (side == "main") {
+string ScenarioDiff::MergedRelationSQL(ClientContext &context, const string &side, const string &table_name,
+                                       const DiffTarget &shape) {
+	if (StringUtil::CIEquals(side, "main")) {
 		if (shape.origin_name.empty()) {
 			throw InvalidInputException("Base catalog '%s' is not attached - ATTACH it first",
 			                            shape.base_catalog_name);
@@ -222,7 +208,7 @@ string MergedRelationSQL(ClientContext &context, const string &side, const strin
 		}
 		return "(SELECT * FROM " + origin + ")";
 	}
-	auto target = ResolveDiffTarget(context, side, table_name);
+	auto target = ResolveTarget(context, side, table_name);
 	if (shape.keyless) {
 		// bag: origin plus inserted copies, minus deleted copies
 		return "((SELECT " + ColumnList(target.pk_columns) + " FROM " + BaseFrom(target, "b") + " UNION ALL " +
@@ -249,7 +235,7 @@ string MergedRelationSQL(ClientContext &context, const string &side, const strin
 	       " d WHERE " + pk_match + " AND d._op IN ('U', 'D')))";
 }
 
-unique_ptr<TableRef> SQLToSubquery(ClientContext &context, const string &sql) {
+unique_ptr<TableRef> ScenarioDiff::SQLToSubquery(ClientContext &context, const string &sql) {
 	auto statements = dc::ParseStatements(context, sql);
 	if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InternalException("anofox_scenario: generated diff SQL did not parse to a single SELECT");
@@ -257,6 +243,8 @@ unique_ptr<TableRef> SQLToSubquery(ClientContext &context, const string &sql) {
 	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(statements[0]));
 	return make_uniq<SubqueryRef>(std::move(select));
 }
+
+namespace {
 
 //===----------------------------------------------------------------------===//
 // scenario_diff(scenario, table)
@@ -271,12 +259,13 @@ unique_ptr<TableRef> ScenarioDiffGenericBindReplace(ClientContext &context, Tabl
 	auto table_name = input.inputs[2].GetValue<string>();
 
 	// Column shape from whichever side is a scenario (identical table schema)
-	auto shape = ResolveDiffTarget(context, side_a == "main" ? side_b : side_a, table_name);
-	auto rel_a = MergedRelationSQL(context, side_a, table_name, shape);
-	auto rel_b = MergedRelationSQL(context, side_b, table_name, shape);
+	auto shape =
+	    ScenarioDiff::ResolveTarget(context, StringUtil::CIEquals(side_a, "main") ? side_b : side_a, table_name);
+	auto rel_a = ScenarioDiff::MergedRelationSQL(context, side_a, table_name, shape);
+	auto rel_b = ScenarioDiff::MergedRelationSQL(context, side_b, table_name, shape);
 	if (shape.keyless) {
 		// bag difference both ways; EXCEPT ALL matches whole rows NULL-safely
-		auto cols = ColumnList(shape.pk_columns);
+		auto cols = ScenarioDiff::ColumnList(shape.pk_columns);
 		string sql = "SELECT " + cols +
 		             ", CAST('added' AS VARCHAR) AS change_type, CAST(NULL AS VARCHAR) AS column_name, CAST(NULL "
 		             "AS VARCHAR) AS old_value, CAST(NULL AS VARCHAR) AS new_value FROM (" +
@@ -284,7 +273,7 @@ unique_ptr<TableRef> ScenarioDiffGenericBindReplace(ClientContext &context, Tabl
 		sql += " UNION ALL SELECT " + cols +
 		       ", 'removed', CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR) FROM (" + rel_a +
 		       " EXCEPT ALL " + rel_b + ")";
-		return SQLToSubquery(context, sql);
+		return ScenarioDiff::SQLToSubquery(context, sql);
 	}
 
 	string pk_join, pk_list_a, pk_list_b, a_pk_null, b_pk_null;
@@ -314,7 +303,7 @@ unique_ptr<TableRef> ScenarioDiffGenericBindReplace(ClientContext &context, Tabl
 		       " AS VARCHAR), CAST(b." + Q(col) + " AS VARCHAR) FROM " + rel_a + " a JOIN " + rel_b + " b ON (" +
 		       pk_join + ") WHERE (a." + Q(col) + " IS DISTINCT FROM b." + Q(col) + ")";
 	}
-	return SQLToSubquery(context, sql);
+	return ScenarioDiff::SQLToSubquery(context, sql);
 }
 
 unique_ptr<TableRef> ScenarioDiffBindReplace(ClientContext &context, TableFunctionBindInput &input) {
@@ -323,11 +312,11 @@ unique_ptr<TableRef> ScenarioDiffBindReplace(ClientContext &context, TableFuncti
 	}
 	auto scenario_name = input.inputs[0].GetValue<string>();
 	auto table_name = input.inputs[1].GetValue<string>();
-	auto target = ResolveDiffTarget(context, scenario_name, table_name);
+	auto target = ScenarioDiff::ResolveTarget(context, scenario_name, table_name);
 	if (target.keyless) {
 		// net I/D count per distinct row, one output row per copy; GROUP BY
 		// treats NULLs as equal (the delta's NULL-safe whole-row identity)
-		auto cols = ColumnList(target.pk_columns);
+		auto cols = ScenarioDiff::ColumnList(target.pk_columns);
 		string sql = "SELECT " + cols +
 		             ", CAST(CASE WHEN __anofox_net > 0 THEN 'added' ELSE 'removed' END AS VARCHAR) AS change_type, "
 		             "CAST(NULL AS VARCHAR) AS column_name, CAST(NULL AS VARCHAR) AS old_value, CAST(NULL AS "
@@ -336,7 +325,7 @@ unique_ptr<TableRef> ScenarioDiffBindReplace(ClientContext &context, TableFuncti
 		             ", CAST(sum(CASE WHEN _op = 'I' THEN " + target.count_expr + " ELSE -" + target.count_expr +
 		             " END) AS BIGINT) AS __anofox_net FROM " +
 		             target.delta_name + " GROUP BY ALL) WHERE __anofox_net <> 0)";
-		return SQLToSubquery(context, sql);
+		return ScenarioDiff::SQLToSubquery(context, sql);
 	}
 
 	string pk_list_d;
@@ -364,7 +353,7 @@ unique_ptr<TableRef> ScenarioDiffBindReplace(ClientContext &context, TableFuncti
 		       target.delta_name + " d JOIN " + BaseFrom(target, "b") + " ON (" + join_cond + ") WHERE d._op = 'U' AND (d." +
 		       Q(col) + " IS DISTINCT FROM b." + Q(col) + ")";
 	}
-	return SQLToSubquery(context, sql);
+	return ScenarioDiff::SQLToSubquery(context, sql);
 }
 
 //===----------------------------------------------------------------------===//
@@ -422,7 +411,7 @@ unique_ptr<TableRef> ScenarioDiffSummaryBindReplace(ClientContext &context, Tabl
 			       "BIGINT) AS rows_added, CAST(0 AS BIGINT) AS rows_modified, CAST(coalesce(-sum(__anofox_net) "
 			       "FILTER (__anofox_net < 0), 0) AS BIGINT) AS rows_removed FROM (SELECT sum(CASE WHEN _op = 'I' "
 			       "THEN " + Q(count_names[t]) + " ELSE -" + Q(count_names[t]) + " END) AS __anofox_net FROM " +
-			       host_prefix + Q(delta_table) + " GROUP BY " + ColumnList(bag_columns[t]) + ")";
+			       host_prefix + Q(delta_table) + " GROUP BY " + ScenarioDiff::ColumnList(bag_columns[t]) + ")";
 			continue;
 		}
 		sql += "SELECT CAST(" + QL(logical) +
@@ -434,7 +423,7 @@ unique_ptr<TableRef> ScenarioDiffSummaryBindReplace(ClientContext &context, Tabl
 		sql = "SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(0 AS BIGINT) AS rows_added, CAST(0 AS BIGINT) AS "
 		      "rows_modified, CAST(0 AS BIGINT) AS rows_removed WHERE 1 = 0";
 	}
-	return SQLToSubquery(context, sql);
+	return ScenarioDiff::SQLToSubquery(context, sql);
 }
 
 } // namespace

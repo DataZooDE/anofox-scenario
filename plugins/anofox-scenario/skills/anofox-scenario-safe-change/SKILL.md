@@ -51,9 +51,15 @@ Decide these first; changing them later means a new scenario.
 
 ## Critical gotchas
 
-- **Preview first.** `scenario_merge_preview(s)` lists every action and flags conflicts, with
-  no side effects. The default `on_conflict := 'abort'` fails on the first conflict and
-  changes nothing.
+- **SQL syntax (DuckDB 2.0+):** after `SET active_grammar_extensions = ['scenario'];` (or
+  `SET current_dialect = 'scenario';`), you can write `DIFF SCENARIO`, `PREVIEW MERGE SCENARIO`,
+  and `MERGE SCENARIO` directly (without colliding with `MERGE INTO`). For quick read-only
+  `INSERT`/`UPDATE`/`DELETE` dry runs that do not need merging, `WHAT IF (...) COMPARE (...)`
+  avoids touching `__anofox_scenario` (though `UPDATE ... FROM`, `DELETE ... USING`,
+  `ON CONFLICT`, and `MERGE INTO` require a persistent `CREATE SCENARIO`).
+- **Preview first.** `scenario_merge_preview(s)` / `PREVIEW MERGE SCENARIO s` lists every
+  action and flags conflicts, with no side effects. The default `on_conflict := 'abort'` fails
+  on the first conflict and changes nothing.
 - **A successful merge closes the scenario:** frozen, `merged_at` set (`scenario_list()`),
   delta empty, a second merge fails. Its diff is empty afterwards, so save a record first.
 - **An empty plan is a no-op:** if the preview lists no rows, `scenario_merge` returns
@@ -301,3 +307,30 @@ SELECT * FROM mapped_lines() ORDER BY id;   -- the base now runs v2
 - To pin the approved version for the runs that use it, keep mappings in a schema of their
   own and merge with `snapshot := 'uom_v2_pinned', snapshot_schema := '<schema>'`
   (`anofox-scenario-snapshot-audit`, "Mapping versions").
+
+## SQL syntax & quick `WHAT IF` dry runs (DuckDB 2.0+)
+
+For a quick read-only dry run without creating a scenario, use `WHAT IF` (or `scenario_what_if`
+on DuckDB 1.5.6); for changes you will merge (or using `MERGE INTO` / `UPDATE ... FROM`), use
+the SQL DDL and merge statements:
+
+```sql
+-- doc-snippets: new session
+SET active_grammar_extensions = ['scenario'];
+CREATE TABLE stock (sku VARCHAR PRIMARY KEY, qty INTEGER);
+INSERT INTO stock VALUES ('A', 10), ('B', 20);
+
+-- Quick read-only dry run (zero writes to __anofox_scenario)
+WHAT IF (UPDATE stock SET qty = qty + 5 WHERE sku = 'A')
+COMPARE (SELECT sku, qty FROM stock ORDER BY sku);
+
+-- Persistent dry run, composable diff/preview, and merge
+CREATE SCENARIO restock ATTACH AS r;
+UPDATE r.stock SET qty = 25 WHERE sku = 'B';
+DETACH SCENARIO r;
+
+SELECT table_name, rows_modified FROM (DIFF SCENARIO restock);
+SELECT key, action, conflict FROM (PREVIEW MERGE SCENARIO restock);
+MERGE SCENARIO restock ON CONFLICT ABORT;
+DROP SCENARIO restock;
+```
