@@ -21,3 +21,9 @@ up. Run them on their own with:
 ```
 New files are picked up when CMake re-runs. Touch `CMakeLists.txt` (or reconfigure) after
 adding one.
+
+## DuckDB 2.0+ PEG syntax tests (`test/sql_peg`)
+SQLLogicTests that enable DuckDB 2.0's PEG grammar (`SET active_grammar_extensions = ['scenario'];`)
+live in `test/sql_peg/*.test_peg` so DuckDB v1.5.6's auto-discovery does not run them where the
+setting does not exist. `test/cpp/test_peg_syntax.cpp` executes all 7 files on DuckDB 2.0+
+(`ANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1`) and skips cleanly on DuckDB 1.5.x.

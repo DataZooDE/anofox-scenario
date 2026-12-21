@@ -46,7 +46,8 @@ trap 'rm -rf "$stray" "$tu"' EXIT
 #     bundled DuckDB on 2.0 (the submodule pin) they all exist and none is planted;
 #     the check still compiles the headers the way a 2.0 build does.
 known="duckdb/common/types/size.hpp duckdb/planner/table_filter_set.hpp duckdb/common/identifier.hpp
-	duckdb/execution/operator/schema/physical_create_trigger.hpp"
+	duckdb/execution/operator/schema/physical_create_trigger.hpp
+	duckdb/parser/grammar_extension.hpp duckdb/parser/peg/dialect_extension.hpp"
 # (b) Every header the sources or the duckdb-compat submodule probe for.
 probed=$(grep -rhoE '__has_include[[:space:]]*\([[:space:]]*["<]duckdb[^">]*[">]' "$root/src" "$compat_include" |
 	sed -E 's/.*["<](duckdb[^">]*)[">]$/\1/' || true)

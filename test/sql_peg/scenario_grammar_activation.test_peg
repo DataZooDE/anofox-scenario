@@ -1,0 +1,218 @@
+# name: test/sql_peg/scenario_grammar_activation.test_peg
+# description: R1: PEG grammar & dialect activation and contextual keyword non-regression
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+# --- inactive by default: scenario DDL syntax fails cleanly ---------------------
+
+statement error
+CREATE SCENARIO g_inactive;
+----
+<REGEX>:.*syntax error.*
+
+# --- activation via active_grammar_extensions = ['scenario'] ------------------
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+statement ok
+CREATE SCENARIO g1 COMMENT 'via grammar';
+
+query TT
+SELECT name, description FROM (SHOW SCENARIOS) WHERE name = 'g1';
+----
+g1	via grammar
+
+# --- switching off grammar extension disables syntax, dialect re-enables it ---
+
+statement ok
+SET active_grammar_extensions = [];
+
+statement error
+CREATE SCENARIO g_off;
+----
+<REGEX>:.*syntax error.*
+
+statement ok
+SET current_dialect = 'scenario';
+
+statement ok
+CREATE SCENARIO d1 COMMENT 'via dialect';
+
+query T
+SELECT name FROM (SHOW SCENARIOS) ORDER BY name;
+----
+d1
+g1
+
+# --- resetting dialect disables syntax until grammar extension reactivated ----
+
+statement ok
+RESET current_dialect;
+
+statement error
+CREATE SCENARIO d_off;
+----
+<REGEX>:.*syntax error.*
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+statement ok
+DROP SCENARIO g1;
+
+statement ok
+DROP SCENARIO d1;
+
+# --- contextual keyword non-regression under active_grammar_extensions --------
+# None of: scenario, scenarios, diff, against, vs, preview, unfreeze, keys,
+# compare, what, macros, snapshot, conflict, abort, ours, theirs, over,
+# materialized become reserved keywords.
+
+statement ok
+CREATE TABLE kw_cols (
+    scenario INT,
+    scenarios INT,
+    diff INT,
+    against INT,
+    vs INT,
+    preview INT,
+    unfreeze INT,
+    keys INT,
+    compare INT,
+    what INT,
+    macros INT,
+    snapshot INT,
+    conflict INT,
+    abort INT,
+    ours INT,
+    theirs INT,
+    over INT,
+    materialized INT
+);
+
+statement ok
+INSERT INTO kw_cols VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18);
+
+query I
+SELECT scenario + scenarios + diff + against + vs + preview + unfreeze + keys +
+       compare + what + macros + snapshot + conflict + abort + ours + theirs +
+       over + materialized
+FROM kw_cols;
+----
+171
+
+statement ok
+CREATE TABLE scenario (id INT, diff INT);
+
+statement ok
+INSERT INTO scenario VALUES (1, 42);
+
+statement ok
+CREATE TABLE scenarios (id INT, preview INT);
+
+statement ok
+INSERT INTO scenarios VALUES (1, 7);
+
+statement ok
+CREATE TABLE diff (id INT, against INT, vs INT);
+
+statement ok
+INSERT INTO diff VALUES (1, 10, 20);
+
+statement ok
+CREATE TABLE compare (id INT, what INT, macros INT, snapshot INT);
+
+statement ok
+INSERT INTO compare VALUES (1, 2, 3, 4);
+
+statement ok
+CREATE TABLE conflict (id INT, abort INT, ours INT, theirs INT, over INT, materialized INT, unfreeze INT, keys INT);
+
+statement ok
+INSERT INTO conflict VALUES (1, 2, 3, 4, 5, 6, 7, 8);
+
+query I
+WITH scenario AS (SELECT id, diff AS vs FROM scenario),
+     against AS (SELECT id, preview AS keys FROM scenarios),
+     compare AS (SELECT id, what AS macros FROM compare)
+SELECT scenario.vs + against.keys + compare.macros
+FROM scenario
+JOIN against USING (id)
+JOIN compare USING (id);
+----
+51
+
+query IIIIIIIIIIIIIIIIII
+SELECT
+    scenarios.id AS scenario,
+    scenarios.id AS scenarios,
+    scenarios.id AS diff,
+    scenarios.id AS against,
+    scenarios.id AS vs,
+    scenarios.id AS preview,
+    scenarios.id AS unfreeze,
+    scenarios.id AS keys,
+    scenarios.id AS compare,
+    scenarios.id AS what,
+    scenarios.id AS macros,
+    scenarios.id AS snapshot,
+    scenarios.id AS conflict,
+    scenarios.id AS abort,
+    scenarios.id AS ours,
+    scenarios.id AS theirs,
+    scenarios.id AS over,
+    scenarios.id AS materialized
+FROM scenario AS scenarios
+JOIN diff AS unfreeze ON scenarios.id = unfreeze.id
+JOIN conflict AS ours ON scenarios.id = ours.id
+WHERE scenarios.id = 1;
+----
+1	1	1	1	1	1	1	1	1	1	1	1	1	1	1	1	1	1
+
+# --- contextual keyword non-regression under current_dialect = 'scenario' -----
+
+statement ok
+SET active_grammar_extensions = [];
+
+statement ok
+SET current_dialect = 'scenario';
+
+query I
+SELECT scenario + scenarios + diff + against + vs + preview + unfreeze + keys +
+       compare + what + macros + snapshot + conflict + abort + ours + theirs +
+       over + materialized
+FROM kw_cols;
+----
+171
+
+query I
+WITH scenario AS (SELECT id, diff AS vs FROM scenario),
+     against AS (SELECT id, preview AS keys FROM scenarios),
+     compare AS (SELECT id, what AS macros FROM compare)
+SELECT scenario.vs + against.keys + compare.macros
+FROM scenario
+JOIN against USING (id)
+JOIN compare USING (id);
+----
+51
+
+statement ok
+UPDATE scenario SET diff = 99 WHERE id = 1;
+
+query I
+SELECT diff FROM scenario WHERE id = 1;
+----
+99
+
+statement ok
+DELETE FROM conflict WHERE theirs = 4;
+
+query I
+SELECT count(*) FROM conflict;
+----
+0
+
+statement ok
+RESET current_dialect;

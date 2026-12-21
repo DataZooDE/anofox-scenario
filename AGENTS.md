@@ -19,10 +19,14 @@ This document guides AI agents in developing the anofox-scenario extension using
 | **Write sinks** | Insert/update/delete against the delta, op-transition matrix, merged-state constraints |
 | **Delta storage** | Per-(scenario, table) delta tables and materialized base copies |
 | **Comparison engine** | Streaming typed diffs and per-table summaries |
-| **Merge-back** | Preview and apply a scenario's delta to the base with conflict policies |
+| **Merge-back** | Preview and apply a scenario's delta to the base with conflict policies, pre-image drift (#53), FK ordering (#54) |
+| **Macro overlay** | `CREATE/DROP MACRO` branching, call-site binding, `scenario_diff_macros`, schema-scoped frozen snapshots |
+| **4-Tier SQL syntax** | DuckDB 2.0+ PEG `GrammarExtension`/`DialectExtension` (`scenario_grammar.cpp`) + portable backing table functions (`scenario_syntax.cpp`) |
+| **Internal-schema guard** | Rejects SQL DML/DDL targeting `__anofox_scenario` (#55) |
+| **Base schema sync** | Intercepts base `ALTER`/`DROP TABLE`: `ADD COLUMN` widening & destructive refusals (#62) |
 | **Registry** | Scenario metadata in `__anofox_scenario`, in the caller's transaction |
 
-See `docs/spec/architecture.md` for the full picture.
+See `docs/architecture/README.md` (and compatibility index `docs/spec/architecture.md`) for the full picture.
 
 ### Architecture Pattern
 
@@ -168,10 +172,10 @@ statement ok
 CALL scenario_create('test_scenario', 'Test description');
 
 # Verify scenario exists
-query ITT
-SELECT scenario_name, status, description FROM scenario_list();
+query TTT
+SELECT name, mode, description FROM scenario_list();
 ----
-test_scenario	active	Test description
+test_scenario	delta	Test description
 
 # Cleanup
 statement ok
@@ -252,22 +256,27 @@ src/
   catalog/                             # the ATTACH-based scenario catalog (v2)
     scenario_storage_extension.cpp     #   ATTACH (TYPE scenario) + BaseSource resolution
     scenario_catalog.cpp               #   Catalog impl, MarkHostWrite, freeze chokepoint
-    scenario_schema_entry.cpp          #   synthetic main schema, DDL rejection (macros excepted)
+    scenario_schema_entry.cpp          #   multi-schema & view mirror, DDL rejection (macros excepted), BindMacroToScenario
     scenario_table_entry.cpp           #   base mirror, virtual identity columns
     scenario_scan.cpp                  #   merge-on-read scan (delta first + suppression)
     scenario_insert.cpp                #   insert sink + PK collision policy
     scenario_update_delete.cpp         #   update/delete sinks (op-transition matrix)
-    scenario_delta.cpp                 #   delta/mat table management + copy helpers
+    scenario_unique.cpp                #   3-way UNIQUE enforcement + keyless bag counting
+    scenario_merge_into.cpp            #   MERGE INTO / ON CONFLICT sink planning
+    scenario_delta.cpp                 #   delta/mat/pre table management + copy helpers
     scenario_registry.cpp              #   registry v2 (caller-transaction catalog ops)
     scenario_macros.cpp                #   macro overlay: CREATE/DROP MACRO in scenarios, scenario_diff_macros
     scenario_internal_guard.cpp        #   rejects SQL writes/DDL on __anofox_scenario (#55)
     scenario_schema_change.cpp         #   base ALTER/DROP TABLE vs. internal tables: ADD COLUMN widening, refusals (#62)
+    scenario_grammar.cpp               #   DuckDB 2.0+ PEG GrammarExtension & DialectExtension ('scenario')
     scenario_transaction.cpp           #   transaction shim (ACID rides the host)
-    include under src/include/catalog/
+    # headers live under src/include/ — see docs/architecture/README.md Source Map
   lifecycle/
-    scenario_lifecycle.cpp             #   CALL create/drop/freeze/unfreeze + scenario_list
+    scenario_lifecycle.cpp             #   CALL create/create_attach/drop/freeze/unfreeze/refresh + scenario_list
     scenario_diff.cpp                  #   scenario_diff/_summary (bind_replace, streaming)
+    scenario_merge.cpp                 #   scenario_merge_preview + scenario_merge (drift, FK order, DuckLake tag)
     scenario_migrate.cpp               #   legacy v0.1 -> v2 migration
+    scenario_syntax.cpp                #   Tier 3/4 portable functions: scenario_table/_compare/_eval/_what_if
 ```
 
 ### Test Structure
@@ -310,13 +319,28 @@ test/sql/
   scenario_merge_keyless_drift.test # 3-way drift for keyless tables in materialized scenarios (#39)
   scenario_ducklake_merge_hardening.test # legacy deltas, rowid columns, net-plan preview, idempotent lake re-merge (#39), empty lake merges
   scenario_delta_keyless_drift.test # keyless delete whose base copies are gone = conflict in delta scenarios (preview, abort/ours/theirs)
-  scenario_merge_empty.test       # merging an empty plan is a no-op: 0|0|0, scenario stays open (not frozen, merged_at NULL)
+  scenario_merge_empty.test       # merging an empty plan is a no-op: 0|0|0|0, scenario stays open (not frozen, merged_at NULL)
   scenario_delta_drift.test       # delta scenarios: pre-images, drift conflicts at merge/preview, branches, legacy (#53)
   scenario_merge_fk_order.test    # merge applies parents first; in-place updates of referenced rows (#54)
-  scenario_base_schema_change.test # base ALTER/DROP TABLE of tables scenarios changed: ADD COLUMN reaches every scenario, other shape changes refused (#62)
+  scenario_base_schema_change.test # base ALTER/DROP TABLE of tables scenarios changed (#62)
+  scenario_exploratory_portable.test # portable (1.5.6 + 2.0) regression suite for PR #76 fixes
+  # plus additional suites: anofox_scenario_load, attach_copy, attach_keyless_dml,
+  # attach_merge, attach_multischema, attach_returning, attach_views, feedback,
+  # scenario_cross_base, scenario_declared_keys, scenario_ducklake_base,
+  # scenario_ducklake_timezone, scenario_function_docs, scenario_merge_back,
+  # scenario_merge_materialized, scenario_readonly_host, scenario_refresh (58 SQL total)
+test/sql_peg/                     # DuckDB 2.0+ PEG syntax suites (.test_peg, skipped on 1.5.6)
+  scenario_grammar_activation.test_peg # GrammarExtension/DialectExtension activation, contextual keywords
+  scenario_ddl_syntax.test_peg    # Tier 1 DDL: CREATE/ATTACH/DETACH/USE/ALTER/FREEZE/UNFREEZE/DROP/SHOW SCENARIOS
+  scenario_diff_merge_syntax.test_peg # Tier 2: DIFF SCENARIO (incl. MACROS, AGAINST/TO/VS), PREVIEW MERGE, MERGE SCENARIO
+  scenario_tier3_reads.test_peg   # Tier 3: AT (SCENARIO => ...), COMPARE SCENARIOS, IN SCENARIO, portable funcs
+  scenario_what_if.test_peg       # Tier 4: inline WHAT IF / COMPARE, CTE lowering, NULL safety, unsupported DML
+  scenario_anofox_domains.test_peg # DataZoo/Anofox end-to-end domain tests (S&OP, production, supplier, twin)
+  scenario_exploratory_fixes.test_peg # PR #76 PEG regression suite (7 total)
 test/cpp/                         # Catch tests linked into unittest (see test/README.md)
   test_prepared_insert.cpp        # client-API prepared INSERT across transactions (#22)
   test_internal_guard.cpp         # internal-schema guard on client-API prepared statements; connections open before LOAD (#55)
+  test_peg_syntax.cpp             # runs test/sql_peg/*.test_peg when ANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1 (skips on 1.5.6)
 ```
 
 ### Claude Code Plugin
@@ -369,15 +393,22 @@ CMakeLists.txt                    # Build config (add source files here)
 extension_config.cmake            # Extension registration
 vcpkg.json                        # Dependencies (currently OpenSSL)
 Makefile                          # Build orchestration
+# Submodules: duckdb/, extension-ci-tools/, duckdb-compat/, datazoo-banner/, posthog-telemetry/
+# First clone: git submodule update --init --recursive
 ```
 
 ### Documentation Structure
 
 ```
 docs/
-  API_REFERENCE.md                # User-facing SQL API (MUST update per function)
-  spec/architecture.md            # Internal design (MUST consult before implementing)
-  UPDATING.md                     # DuckDB version-bump procedure
+  README.md                       # Documentation Hub (two-stream switcher + reading paths)
+  API_REFERENCE.md                # Stream 1 canonical SQL API, 4-tier syntax, functions, settings
+  guide/                          # Stream 1: inclusive onboarding, workflows, tips & recipes (01..06)
+  architecture/                   # Stream 2: engine internals (incl. duckdb-compatibility.md), Mermaid diagrams, Source Map, Glossary
+  design/scenario-macros.md       # Implemented design record for macro branching
+  spec/architecture.md            # Compatibility index linking to docs/architecture/
+  UPDATING.md                     # DuckDB 1.5.6 / 2.0 version-bump procedure
+examples/                         # 9 self-contained runnable .sql scripts (make check-examples)
 ```
 
 The v0.1 requirements and design documents were removed once v2 shipped; the
@@ -499,21 +530,27 @@ All state lives in the host database under the internal `__anofox_scenario` sche
 (created lazily by the first `scenario_create`, in the caller's transaction):
 
 ```sql
--- Registry v2 (reserved columns land in later phases)
+-- Registry v2 (10 columns)
 __anofox_scenario.registry(
     scenario_id BIGINT PRIMARY KEY,      -- from __anofox_scenario.registry_seq
     name VARCHAR NOT NULL UNIQUE,
     mode VARCHAR NOT NULL,               -- 'delta' | 'materialized'
     frozen BOOLEAN NOT NULL,
     parent_id BIGINT,                    -- branches
-    base_snapshot_id BIGINT,             -- Phase 4: DuckLake bases
+    base_snapshot_id BIGINT,             -- currently unused/NULL (DuckLake pins use created_at)
     created_at TIMESTAMP NOT NULL,
-    merged_at TIMESTAMP,                 -- Phase 6: merge-back
-    description VARCHAR)
+    merged_at TIMESTAMP,                 -- set on successful merge-back
+    description VARCHAR,
+    base_catalog VARCHAR)                -- attached base catalog ('' = host)
 
 -- Declared keys (key_columns :=), created lazily like the registry (#34)
 __anofox_scenario.scenario_tables(scenario_id BIGINT, table_name VARCHAR, key_columns VARCHAR[],
                                   PRIMARY KEY (scenario_id, table_name))
+
+-- Macro overlay, created lazily by the first macro write
+__anofox_scenario.scenario_macros(scenario_id BIGINT, schema_name VARCHAR, macro_name VARCHAR,
+                                  macro_kind VARCHAR, definition VARCHAR, origin VARCHAR,
+                                  changed_at TIMESTAMP)
 
 -- One delta table per (scenario, base table), created by the table's FIRST WRITE
 -- (not by scenario_create, #34); the changelog contract. Identity: scenario_tables

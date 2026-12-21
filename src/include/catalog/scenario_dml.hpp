@@ -112,9 +112,10 @@ public:
 	bool HasSecondary() const {
 		return !secondary_indexes.empty();
 	}
-	//! Probe rows (full table layout) against the base PRIMARY KEY index.
+	//! Probe rows (full physical table layout) against the base PRIMARY KEY index,
+	//! or (for declared key_columns without a base PK) scan the base key columns.
 	//! Throws the raw ConstraintException on a collision.
-	void ProbePrimaryKey(DataChunk &rows);
+	void ProbePrimaryKey(ClientContext &context, DataChunk &rows);
 	//! Probe rows (full table layout) against the base's secondary UNIQUE
 	//! indexes, ignoring base rows the scenario replaced. pending_replaced
 	//! lists keys (full rows, key columns set) this statement turns into 'D'/'U'

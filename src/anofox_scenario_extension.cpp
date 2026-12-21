@@ -1,9 +1,11 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "anofox_scenario_extension.hpp"
+#include "catalog/scenario_grammar.hpp"
 #include "catalog/scenario_storage_extension.hpp"
 #include "lifecycle/scenario_diff.hpp"
 #include "lifecycle/scenario_lifecycle.hpp"
+#include "lifecycle/scenario_syntax.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/config.hpp"
@@ -20,10 +22,16 @@
 #endif
 
 
+#ifdef EXT_VERSION_ANOFOX_SCENARIO
+#define ANOFOX_SCENARIO_BANNER_VERSION EXT_VERSION_ANOFOX_SCENARIO
+#else
+#define ANOFOX_SCENARIO_BANNER_VERSION "dev"
+#endif
+
 // Deliberately outside namespace duckdb: the banner library is DuckDB-agnostic
 // and the guard macro refers to this object from every guarded source file.
 const datazoo::BannerInfo ANOFOX_SCENARIO_BANNER {
-    "anofox_scenario", "0.1.0", "https://github.com/DataZooDE/anofox-scenario"};
+    "anofox_scenario", ANOFOX_SCENARIO_BANNER_VERSION, "https://github.com/DataZooDE/anofox-scenario"};
 
 namespace duckdb {
 
@@ -64,6 +72,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScenarioMigrate::RegisterFunctions(loader);
 	// scenario_merge_preview + CALL scenario_merge (merge-back)
 	ScenarioMergeBack::RegisterFunctions(loader);
+	// Backing table functions (scenario_table, scenario_compare, scenario_eval, scenario_what_if)
+	ScenarioSyntax::RegisterFunctions(loader);
+	// DuckDB 2.0 PEG grammar & dialect extension ('scenario')
+	ScenarioGrammar::Register(loader);
 
 	// Merge-on-read tuning: up to this many updated/deleted keys, base rows
 	// are matched against an in-memory hash set of those keys (lock-free,

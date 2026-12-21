@@ -1,0 +1,349 @@
+# name: test/sql_peg/scenario_anofox_domains.test_peg
+# description: DoD: End-to-end DataZoo/Anofox domain workflows using the 4-tier scenario SQL syntax
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+# ==============================================================================
+# 1. optimize-replenishment (S&OP / Demand Planning)
+# ==============================================================================
+
+statement ok
+CREATE TABLE ir_skus (
+    sku VARCHAR PRIMARY KEY,
+    name VARCHAR,
+    category VARCHAR,
+    unit_cost DECIMAL(10, 2),
+    margin DECIMAL(10, 2),
+    pallet_units INTEGER,
+    on_hand DOUBLE,
+    on_order DOUBLE
+);
+
+statement ok
+INSERT INTO ir_skus VALUES
+    ('SKU-BBQ-01', 'Charcoal 5kg', 'BBQ', 4.50, 3.00, 40, 120, 40),
+    ('SKU-DRK-01', 'Sparkling Water 12pk', 'Drinks', 3.20, 2.10, 60, 200, 60),
+    ('SKU-PNT-01', 'Pasta 500g', 'Pantry', 0.90, 0.70, 100, 500, 0);
+
+statement ok
+CREATE TABLE ir_plan (
+    service_level VARCHAR,
+    sku VARCHAR,
+    pallets INTEGER,
+    units INTEGER,
+    cost DECIMAL(10, 2),
+    exp_margin DECIMAL(10, 2),
+    fill_rate_pct DOUBLE,
+    PRIMARY KEY (service_level, sku)
+);
+
+statement ok
+INSERT INTO ir_plan VALUES
+    ('95%', 'SKU-BBQ-01', 5, 200, 900.00, 600.00, 95.2),
+    ('95%', 'SKU-DRK-01', 4, 240, 768.00, 504.00, 95.5),
+    ('95%', 'SKU-PNT-01', 3, 300, 270.00, 210.00, 96.0),
+    ('99%', 'SKU-BBQ-01', 7, 280, 1260.00, 840.00, 99.1),
+    ('99%', 'SKU-DRK-01', 6, 360, 1152.00, 756.00, 99.2);
+
+statement ok
+CREATE MATERIALIZED SCENARIO baseline COMMENT 'Approved S&OP baseline';
+
+statement ok
+CREATE SCENARIO heatwave_promo FROM baseline COMMENT 'Summer BBQ +40% uplift' ATTACH AS hw;
+
+statement ok
+UPDATE hw.ir_plan
+SET units = units + 100,
+    cost = cost + 400.00,
+    exp_margin = exp_margin + 250.00
+WHERE sku IN (SELECT sku FROM hw.ir_skus WHERE category IN ('BBQ', 'Drinks'));
+
+statement ok
+DETACH SCENARIO hw;
+
+# Multi-scenario category comparison + PIVOT
+query TRRR
+PIVOT (
+    COMPARE SCENARIOS (main, baseline, heatwave_promo) AS (
+        SELECT s.category, sum(p.cost) AS total_cost
+        FROM ir_plan p
+        JOIN ir_skus s USING (sku)
+        GROUP BY s.category
+    )
+) ON scenario USING sum(total_cost)
+ORDER BY category;
+----
+BBQ	2160.0	2960.0	2160.0
+Drinks	1920.0	2720.0	1920.0
+Pantry	270.0	270.0	270.0
+
+# Ephemeral inline WHAT IF budget cap exploration (no registry write)
+query TRR
+SELECT scenario, service_level, total_cost
+FROM (
+    WHAT IF (
+        UPDATE ir_plan
+        SET units = CAST(units * 0.85 AS INTEGER),
+            cost = round(cost * 0.85, 2)
+        WHERE service_level = '99%'
+    )
+    COMPARE (
+        SELECT service_level, sum(cost) AS total_cost
+        FROM ir_plan
+        GROUP BY service_level
+    )
+)
+ORDER BY scenario, service_level;
+----
+main	95%	1938.0
+main	99%	2412.0
+what_if	95%	1938.0
+what_if	99%	2050.2
+
+statement ok
+DROP SCENARIO heatwave_promo;
+
+statement ok
+DROP SCENARIO baseline;
+
+# ==============================================================================
+# 2. optimize-production (Scheduling & Changeover Optimization + Macros)
+# ==============================================================================
+
+statement ok
+CREATE TABLE pp_orders (
+    order_id VARCHAR PRIMARY KEY,
+    line VARCHAR,
+    product VARCHAR,
+    customer VARCHAR,
+    volume_kbtl DOUBLE,
+    proc_min DOUBLE,
+    due_min INTEGER
+);
+
+statement ok
+INSERT INTO pp_orders VALUES
+    ('ORD-1', 'L1', 'Cola-1L', 'CustA', 12.0, 100.0, 480),
+    ('ORD-2', 'L1', 'Cola-0.5L', 'CustB', 8.0, 50.0, 480),
+    ('ORD-3', 'L2', 'Water-1L', 'CustC', 15.0, 80.0, 480);
+
+statement ok
+CREATE TABLE pp_scenarios (
+    volume DOUBLE,
+    changeovers INTEGER,
+    makespan_min DOUBLE
+);
+
+statement ok
+INSERT INTO pp_scenarios VALUES (35.0, 4, 230.0);
+
+statement ok
+CREATE MACRO effective_proc_min(proc_min, factor) AS proc_min * 1.0;
+
+statement ok
+CREATE SCENARIO smed_project WITH KEYS (pp_scenarios (volume, changeovers)) COMMENT 'SMED -40% changeover' ATTACH AS smed;
+
+statement ok
+CREATE OR REPLACE MACRO smed.effective_proc_min(proc_min, factor) AS proc_min * factor;
+
+statement ok
+UPDATE smed.pp_orders SET proc_min = smed.effective_proc_min(proc_min, 0.6) WHERE line = 'L1';
+
+statement ok
+UPDATE smed.pp_scenarios SET changeovers = 2, makespan_min = 170.0 WHERE volume = 35.0;
+
+query TT
+SELECT macro_name, change_type FROM (DIFF SCENARIO smed_project MACROS);
+----
+effective_proc_min	modified
+
+query TT
+SELECT order_id, new_value FROM (DIFF SCENARIO smed_project ON pp_orders) ORDER BY order_id;
+----
+ORD-1	60.0
+ORD-2	30.0
+
+query TTR
+SELECT scenario, line, total_min
+FROM (
+    WHAT IF (UPDATE pp_orders SET proc_min = proc_min * 0.6)
+    COMPARE (SELECT line, sum(proc_min) AS total_min FROM pp_orders GROUP BY line)
+)
+ORDER BY scenario, line;
+----
+main	L1	150.0
+main	L2	80.0
+what_if	L1	90.0
+what_if	L2	48.0
+
+statement ok
+DETACH SCENARIO smed;
+
+statement ok
+DROP SCENARIO smed_project;
+
+# ==============================================================================
+# 3. supplier-lead-times (Disruption Resilience + Cross-Scenario Joins + Merge)
+# ==============================================================================
+
+statement ok
+CREATE TABLE suppliers (
+    supplier_id VARCHAR PRIMARY KEY,
+    name VARCHAR,
+    region VARCHAR,
+    promised_days INTEGER
+);
+
+statement ok
+INSERT INTO suppliers VALUES
+    ('SUP-1', 'Rotterdam Logistics', 'EU', 10),
+    ('SUP-2', 'Pacific Freight', 'APAC', 21);
+
+statement ok
+CREATE TABLE disruptions (
+    supplier_id VARCHAR,
+    start_date DATE,
+    end_date DATE,
+    kind VARCHAR,
+    what VARCHAR
+);
+
+statement ok
+INSERT INTO disruptions VALUES
+    ('SUP-2', DATE '2026-04-01', DATE '2026-04-05', 'weather', 'Typhoon delay');
+
+statement ok
+CREATE SCENARIO q2_strike WITH KEYS (disruptions (supplier_id, start_date)) COMMENT 'Port strike resilience' ATTACH AS q2;
+
+statement ok
+INSERT INTO q2.disruptions VALUES ('SUP-1', DATE '2026-05-01', DATE '2026-05-10', 'labor', 'Dock strike');
+
+statement ok
+UPDATE q2.suppliers SET promised_days = promised_days + 7 WHERE supplier_id = 'SUP-1';
+
+statement ok
+DETACH SCENARIO q2;
+
+# Cross-scenario join via AT (SCENARIO => ...)
+query TIIT
+SELECT m.supplier_id, m.promised_days AS base_days, s.promised_days AS strike_days, d.kind
+FROM suppliers AT (SCENARIO => 'main') m
+JOIN suppliers AT (SCENARIO => 'q2_strike') s USING (supplier_id)
+JOIN disruptions AT (SCENARIO => 'q2_strike') d USING (supplier_id)
+ORDER BY m.supplier_id;
+----
+SUP-1	10	17	labor
+SUP-2	21	21	weather
+
+# Concurrent base update triggers conflict preview -> resolve ON CONFLICT OURS + SNAPSHOT
+statement ok
+UPDATE suppliers SET promised_days = 12 WHERE supplier_id = 'SUP-1';
+
+query TTTT
+SELECT table_name, key, action, conflict
+FROM (PREVIEW MERGE SCENARIO q2_strike)
+ORDER BY table_name, key;
+----
+disruptions	SUP-1|2026-05-01	insert	false
+suppliers	SUP-1	update	true
+
+query IIII
+MERGE SCENARIO q2_strike ON CONFLICT OURS SNAPSHOT q2_resilience;
+----
+2	2	1	0
+
+query TT
+SELECT mode, frozen FROM (SHOW SCENARIOS) WHERE name = 'q2_resilience';
+----
+materialized	true
+
+query I
+SELECT promised_days FROM suppliers WHERE supplier_id = 'SUP-1';
+----
+17
+
+statement ok
+DROP SCENARIO q2_resilience;
+
+statement ok
+DROP SCENARIO q2_strike;
+
+# ==============================================================================
+# 4. inventory-twin (Parameter Calibration Dry-Run ETL via USE SCENARIO)
+# ==============================================================================
+
+statement ok
+CREATE TABLE proposals (
+    id VARCHAR PRIMARY KEY,
+    sku VARCHAR,
+    parameter VARCHAR,
+    old_num DOUBLE,
+    new_num DOUBLE,
+    status VARCHAR
+);
+
+statement ok
+INSERT INTO proposals VALUES
+    ('P-1', 'SKU-BBQ-01', 'safety_stock', 50.0, 60.0, 'pending'),
+    ('P-2', 'SKU-DRK-01', 'reorder_point', 80.0, 90.0, 'pending');
+
+statement ok
+CREATE SCENARIO etl_cal COMMENT 'Parameter calibration dry-run' ATTACH AS etl;
+
+statement ok
+USE SCENARIO etl;
+
+statement ok
+UPDATE proposals SET new_num = new_num * 1.05, status = 'approved' WHERE parameter = 'safety_stock';
+
+query T
+SELECT name FROM (SHOW SCENARIOS) WHERE name = 'etl_cal';
+----
+etl_cal
+
+query TI
+SELECT table_name, rows_modified FROM (DIFF SCENARIO etl_cal);
+----
+proposals	1
+
+query TTTT
+SELECT id, column_name, old_value, new_value
+FROM (DIFF SCENARIO etl_cal ON proposals)
+ORDER BY column_name;
+----
+P-1	new_num	60.0	63.0
+P-1	status	pending	approved
+
+statement ok
+FREEZE SCENARIO etl_cal;
+
+statement error
+UPDATE proposals SET status = 'rejected' WHERE id = 'P-2';
+----
+<REGEX>:.*frozen.*
+
+statement ok
+UNFREEZE SCENARIO etl_cal;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH SCENARIO etl;
+
+query IIII
+MERGE SCENARIO etl_cal;
+----
+1	1	0	0
+
+query RT
+SELECT new_num, status FROM proposals WHERE id = 'P-1';
+----
+63.0	approved
+
+statement ok
+DROP SCENARIO etl_cal;

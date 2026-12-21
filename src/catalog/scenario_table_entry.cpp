@@ -79,10 +79,10 @@ vector<idx_t> ScenarioTableEntry::IdentityColumns() const {
 	if (!key_columns.empty()) {
 		return key_columns;
 	}
-	// keyless: whole-row identity (bag semantics via the delta's _count)
+	// keyless: whole-row identity over physical columns (bag semantics via the delta's _count)
 	vector<idx_t> result;
-	for (idx_t col = 0; col < GetColumns().LogicalColumnCount(); col++) {
-		result.push_back(col);
+	for (auto &col : GetColumns().Physical()) {
+		result.push_back(col.Physical().index);
 	}
 	return result;
 }
@@ -93,7 +93,7 @@ virtual_column_map_t ScenarioTableEntry::GetVirtualColumns() const {
 	    make_pair(SCENARIO_ORIGIN_COLUMN_ID, TableColumn(dc::Ident("__scenario_origin"), LogicalType::TINYINT)));
 	auto identity = IdentityColumns();
 	for (idx_t k = 0; k < identity.size(); k++) {
-		auto &column = GetColumn(LogicalIndex(identity[k]));
+		auto &column = GetColumns().GetColumn(PhysicalIndex(identity[k]));
 		result.insert(make_pair(SCENARIO_KEY_COLUMN_START + k,
 		                        TableColumn(dc::Ident("__scenario_key_" + to_string(k)), column.Type())));
 	}

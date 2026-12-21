@@ -1,0 +1,350 @@
+# name: test/sql_peg/scenario_what_if.test_peg
+# description: R5: Tier 4 ephemeral inline WHAT IF queries, NULL-safe predicates, read-only/view/Parquet, zero registry writes
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+require parquet
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+# --- base setup ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, price DOUBLE, note VARCHAR DEFAULT 'std');
+
+statement ok
+INSERT INTO items VALUES (1, 10.0, 'a'), (2, 20.0, 'b'), (3, 30.0, 'c');
+
+statement ok
+CREATE SCHEMA analytics;
+
+statement ok
+CREATE TABLE analytics.orders (id INTEGER PRIMARY KEY, qty INTEGER);
+
+statement ok
+INSERT INTO analytics.orders VALUES (1, 5), (2, 10);
+
+# --- zero writes to __anofox_scenario before any scenario exists ---------------
+
+query IR
+WHAT IF (UPDATE items SET price = price * 1.1 WHERE id = 1)
+SELECT id, price FROM items ORDER BY id;
+----
+1	11.0
+2	20.0
+3	30.0
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name = '__anofox_scenario';
+----
+0
+
+# base table untouched
+query IR
+SELECT id, price FROM items WHERE id = 1;
+----
+1	10.0
+
+# --- zero writes to __anofox_scenario when registry already exists -------------
+
+statement ok
+CREATE SCENARIO keep_me;
+
+query I
+SELECT count(*) FROM __anofox_scenario.registry;
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = '__anofox_scenario';
+----
+1
+
+query IR
+WHAT IF (INSERT INTO items VALUES (4, 40.0, 'd'); DELETE FROM items WHERE id = 2)
+SELECT count(*), sum(price) FROM items;
+----
+3	80.0
+
+query II
+SELECT (SELECT count(*) FROM __anofox_scenario.registry),
+       (SELECT count(*) FROM duckdb_tables() WHERE schema_name = '__anofox_scenario');
+----
+1	1
+
+statement ok
+DROP SCENARIO keep_me;
+
+# --- chained DML, INSERT SELECT, DEFAULT, schema-qualified refs, user CTEs -----
+
+# INSERT INTO t SELECT ... FROM t sees pre-insert t, followed by VALUES DEFAULT, UPDATE DEFAULT, and DELETE
+query IRT
+WHAT IF (
+    INSERT INTO items (id, price) SELECT id + 100, price * 2 FROM items WHERE id = 1;
+    INSERT INTO items VALUES (102, 40.0, DEFAULT);
+    UPDATE items SET note = DEFAULT WHERE id = 2;
+    DELETE FROM items WHERE id = 3
+)
+SELECT id, price, note FROM items ORDER BY id;
+----
+1	10.0	a
+2	20.0	std
+101	20.0	std
+102	40.0	std
+
+# multi-table DML + schema-qualified column references
+query II
+WHAT IF (
+    UPDATE analytics.orders SET qty = qty + 5 WHERE analytics.orders.id = 1;
+    UPDATE items SET price = price + 1.0 WHERE id = 1
+)
+SELECT o.qty, i.price FROM analytics.orders o JOIN items i USING (id) WHERE o.id = 1;
+----
+10	11.0
+
+# user CTE inside WHAT IF query (CTE declaration order preserved)
+query I
+WHAT IF (UPDATE items SET price = price + 15)
+WITH expensive AS (SELECT * FROM items WHERE price > 30)
+SELECT count(*) FROM expensive;
+----
+2
+
+# composable outer query
+query IR
+SELECT id, price
+FROM (WHAT IF (DELETE FROM items WHERE id = 2) SELECT id, price FROM items)
+WHERE id >= 2
+ORDER BY id;
+----
+3	30.0
+
+# --- WHAT IF (...) COMPARE (...) -----------------------------------------------
+
+query TIR
+SELECT scenario, id, price
+FROM (
+    WHAT IF (UPDATE items SET price = price * 2 WHERE id = 1)
+    COMPARE (SELECT id, price FROM items)
+)
+ORDER BY scenario, id;
+----
+main	1	10.0
+main	2	20.0
+main	3	30.0
+what_if	1	20.0
+what_if	2	20.0
+what_if	3	30.0
+
+query IRR
+PIVOT (
+    WHAT IF (UPDATE items SET price = price * 2)
+    COMPARE (SELECT id, sum(price) AS tot FROM items GROUP BY id)
+) ON scenario USING sum(tot)
+ORDER BY id;
+----
+1	10.0	20.0
+2	20.0	40.0
+3	30.0	60.0
+
+# --- NULL-safe predicate handling vs plain-table oracle ------------------------
+
+statement ok
+CREATE TABLE null_src (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO null_src VALUES (1, 10), (2, NULL), (3, 30);
+
+statement ok
+CREATE TABLE null_oracle AS SELECT * FROM null_src;
+
+statement ok
+DELETE FROM null_oracle WHERE v > 15;
+
+statement ok
+UPDATE null_oracle SET v = 999 WHERE v < 15;
+
+# row (2, NULL) must be NEITHER deleted NOR modified
+query II
+WHAT IF (
+    DELETE FROM null_src WHERE v > 15;
+    UPDATE null_src SET v = 999 WHERE v < 15
+)
+SELECT id, v FROM null_src ORDER BY id;
+----
+1	999
+2	NULL
+
+query I
+SELECT count(*) FROM (
+    (WHAT IF (DELETE FROM null_src WHERE v > 15; UPDATE null_src SET v = 999 WHERE v < 15)
+     SELECT id, v FROM null_src)
+    EXCEPT ALL
+    SELECT id, v FROM null_oracle
+);
+----
+0
+
+# --- read-only hosts, views, and Parquet files ---------------------------------
+
+# READ_ONLY attached database
+statement ok
+ATTACH '__TEST_DIR__/wif_ro.db' AS ro_db;
+
+statement ok
+CREATE TABLE ro_db.main.prices (id INTEGER PRIMARY KEY, p DOUBLE);
+
+statement ok
+INSERT INTO ro_db.main.prices VALUES (1, 5.0), (2, 10.0);
+
+statement ok
+DETACH ro_db;
+
+statement ok
+ATTACH '__TEST_DIR__/wif_ro.db' AS ro_db (READ_ONLY);
+
+query IR
+WHAT IF (UPDATE ro_db.main.prices SET p = p * 2 WHERE id = 1)
+SELECT id, p FROM ro_db.main.prices ORDER BY id;
+----
+1	10.0
+2	10.0
+
+statement ok
+DETACH ro_db;
+
+# View target
+statement ok
+CREATE VIEW items_v AS SELECT id, price FROM items;
+
+query IR
+WHAT IF (UPDATE items_v SET price = price + 5 WHERE id = 2)
+SELECT id, price FROM items_v ORDER BY id;
+----
+1	10.0
+2	25.0
+3	30.0
+
+# Parquet file target
+statement ok
+COPY items TO '__TEST_DIR__/wif_items.parquet';
+
+query IR
+WHAT IF (UPDATE '__TEST_DIR__/wif_items.parquet' SET price = price * 3 WHERE id = 1)
+SELECT id, price FROM '__TEST_DIR__/wif_items.parquet' ORDER BY id;
+----
+1	30.0
+2	20.0
+3	30.0
+
+# --- direct scenario_what_if(...) calls ----------------------------------------
+
+query IR
+SELECT id, price
+FROM scenario_what_if('UPDATE items SET price = price + 1 WHERE id = 1', 'SELECT id, price FROM items')
+ORDER BY id;
+----
+1	11.0
+2	20.0
+3	30.0
+
+query TIR
+SELECT scenario, id, price
+FROM scenario_what_if('UPDATE items SET price = price + 1 WHERE id = 1', 'SELECT id, price FROM items', compare := true)
+ORDER BY scenario, id;
+----
+main	1	10.0
+main	2	20.0
+main	3	30.0
+what_if	1	11.0
+what_if	2	20.0
+what_if	3	30.0
+
+# --- active non-main schema resolution (USE memory.analytics) ----------------
+
+statement ok
+CREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER);
+
+statement ok
+INSERT INTO orders VALUES (1, 1000), (2, 2000);
+
+statement ok
+USE memory.analytics;
+
+query II
+WHAT IF (UPDATE orders SET qty = qty + 50 WHERE id = 1)
+SELECT id, qty FROM orders ORDER BY id;
+----
+1	55
+2	10
+
+query II
+WHAT IF (UPDATE main.orders SET qty = qty + 1 WHERE id = 1)
+SELECT id, qty FROM main.orders ORDER BY id;
+----
+1	1001
+2	2000
+
+statement ok
+USE memory.main;
+
+query II
+SELECT id, qty FROM orders ORDER BY id;
+----
+1	1000
+2	2000
+
+query II
+SELECT id, qty FROM analytics.orders ORDER BY id;
+----
+1	5
+2	10
+
+# --- unsupported DML errors point to persistent CREATE SCENARIO ----------------
+
+statement error
+SELECT * FROM (WHAT IF (UPDATE items SET price = o.qty FROM analytics.orders o WHERE items.id = o.id) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (DELETE FROM items USING analytics.orders o WHERE items.id = o.id) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (INSERT INTO items VALUES (1, 99.0, 'x') ON CONFLICT DO NOTHING) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (INSERT OR REPLACE INTO items VALUES (1, 99.0, 'x')) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (MERGE INTO items USING analytics.orders o ON items.id = o.id WHEN MATCHED THEN DELETE) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (DELETE FROM items WHERE id = 1 RETURNING *) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (WITH c AS (SELECT 1 AS k) UPDATE items SET price = 0 WHERE id IN (SELECT k FROM c)) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (INSERT INTO items DEFAULT VALUES) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*
+
+statement error
+SELECT * FROM (WHAT IF (INSERT INTO items BY NAME SELECT 9 AS id, 9.0 AS price) SELECT * FROM items);
+----
+<REGEX>:.*CREATE SCENARIO.*

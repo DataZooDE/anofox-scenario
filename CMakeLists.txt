@@ -28,6 +28,16 @@ endif()
 if(EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/execution/operator/schema/physical_create_trigger.hpp")
   add_definitions(-DDUCKDB_COMPAT_CREATE_TRIGGER)
 endif()
+if(EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/parser/grammar_extension.hpp"
+   AND EXISTS "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}/src/include/duckdb/parser/peg/dialect_extension.hpp")
+  add_definitions(-DANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1)
+  set_property(GLOBAL PROPERTY ANOFOX_SCENARIO_HAS_PEG_GRAMMAR 1)
+else()
+  add_definitions(-DANOFOX_SCENARIO_HAS_PEG_GRAMMAR=0)
+  set_property(GLOBAL PROPERTY ANOFOX_SCENARIO_HAS_PEG_GRAMMAR 0)
+endif()
+set_property(GLOBAL PROPERTY ANOFOX_SCENARIO_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set_property(GLOBAL PROPERTY ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR "${ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR}")
 
 # Add PostHog telemetry library (requires OpenSSL, not available for WASM/MinGW/cross-compile)
 set(TELEMETRY_SUPPORTED TRUE)
@@ -103,10 +113,12 @@ set(EXTENSION_SOURCES
     src/catalog/scenario_merge_into.cpp
     src/catalog/scenario_transaction.cpp
     src/catalog/scenario_storage_extension.cpp
+    src/catalog/scenario_grammar.cpp
     src/lifecycle/scenario_lifecycle.cpp
     src/lifecycle/scenario_diff.cpp
     src/lifecycle/scenario_migrate.cpp
     src/lifecycle/scenario_merge.cpp
+    src/lifecycle/scenario_syntax.cpp
 )
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
@@ -177,12 +189,18 @@ if(NOT EMSCRIPTEN AND NOT CMAKE_VERSION VERSION_LESS "3.19")
     set_property(GLOBAL PROPERTY ANOFOX_SCENARIO_CPP_TESTS ${ANOFOX_SCENARIO_CPP_TESTS})
     function(anofox_scenario_add_cpp_tests)
         get_property(sources GLOBAL PROPERTY ANOFOX_SCENARIO_CPP_TESTS)
+        get_property(ext_src_dir GLOBAL PROPERTY ANOFOX_SCENARIO_SOURCE_DIR)
+        get_property(duckdb_src_dir GLOBAL PROPERTY ANOFOX_SCENARIO_DUCKDB_SOURCE_DIR)
+        get_property(has_peg GLOBAL PROPERTY ANOFOX_SCENARIO_HAS_PEG_GRAMMAR)
         if(TARGET unittest AND sources)
             target_sources(unittest PRIVATE ${sources})
+            target_include_directories(unittest PRIVATE "${duckdb_src_dir}/test/sqlite")
             # the built extension file, for lines that do not link it into
             # unittest (DuckDB 2.0)
             target_compile_definitions(unittest PRIVATE
-                ANOFOX_SCENARIO_EXTENSION_FILE="${CMAKE_BINARY_DIR}/extension/anofox_scenario/anofox_scenario.duckdb_extension")
+                ANOFOX_SCENARIO_EXTENSION_FILE="${CMAKE_BINARY_DIR}/extension/anofox_scenario/anofox_scenario.duckdb_extension"
+                ANOFOX_SCENARIO_SOURCE_DIR="${ext_src_dir}"
+                ANOFOX_SCENARIO_HAS_PEG_GRAMMAR=${has_peg})
         endif()
     endfunction()
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL anofox_scenario_add_cpp_tests)

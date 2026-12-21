@@ -1,0 +1,391 @@
+# name: test/sql_peg/scenario_tier3_reads.test_peg
+# description: R4: Tier 3 zero-ATTACH reads (AT SCENARIO =>), COMPARE SCENARIOS, IN SCENARIO, and direct backing functions
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+# --- base setup ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE demand (id INTEGER PRIMARY KEY, region VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO demand VALUES (1, 'EU', 100), (2, 'US', 200), (3, 'EU', 150);
+
+statement ok
+CREATE SCHEMA analytics;
+
+statement ok
+CREATE TABLE analytics.events (id INTEGER PRIMARY KEY, tag VARCHAR);
+
+statement ok
+INSERT INTO analytics.events VALUES (1, 'base');
+
+statement ok
+CREATE TABLE "a.b" (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO "a.b" VALUES (1, 'orig');
+
+statement ok
+CREATE VIEW demand_tot AS SELECT region, sum(qty) AS tot FROM demand GROUP BY region;
+
+# populate two scenarios and leave both unattached initially
+statement ok
+CREATE SCENARIO opt ATTACH AS opt_a;
+
+statement ok
+UPDATE opt_a.demand SET qty = 130 WHERE id = 1;
+
+statement ok
+INSERT INTO opt_a.demand VALUES (4, 'APAC', 300);
+
+statement ok
+INSERT INTO opt_a.analytics.events VALUES (2, 'opt');
+
+statement ok
+UPDATE opt_a."a.b" SET v = 'opt_dot' WHERE id = 1;
+
+statement ok
+DETACH SCENARIO opt_a;
+
+statement ok
+CREATE SCENARIO cons ATTACH AS cons_a;
+
+statement ok
+UPDATE cons_a.demand SET qty = 80 WHERE id = 1;
+
+statement ok
+DELETE FROM cons_a.demand WHERE id = 3;
+
+statement ok
+DETACH SCENARIO cons_a;
+
+# --- FROM <table> AT (SCENARIO => '<name>') ------------------------------------
+
+# unattached read-only path
+query II
+SELECT id, qty FROM demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+# implicit alias preserves table name
+query I
+SELECT demand.qty FROM demand AT (SCENARIO => 'opt') ORDER BY demand.id LIMIT 1;
+----
+130
+
+# explicit alias after AT (...)
+query I
+SELECT d.qty FROM demand AT (SCENARIO => 'opt') AS d ORDER BY d.id LIMIT 1;
+----
+130
+
+# explicit alias before AT (...)
+query I
+SELECT d.qty FROM demand d AT (SCENARIO => 'opt') ORDER BY d.id LIMIT 1;
+----
+130
+
+# two aliases forbidden
+statement error
+SELECT * FROM demand d1 AT (SCENARIO => 'opt') d2;
+----
+<REGEX>:.*
+
+# attached fast path returns identical rows
+statement ok
+ATTACH SCENARIO opt AS opt_fast;
+
+query II
+SELECT id, qty FROM demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+statement ok
+DETACH SCENARIO opt_fast;
+
+# cross-scenario JOIN
+query III
+SELECT a.id, a.qty AS opt_qty, b.qty AS cons_qty
+FROM demand AT (SCENARIO => 'opt') a
+JOIN demand AT (SCENARIO => 'cons') b USING (id)
+ORDER BY a.id;
+----
+1	130	80
+2	200	200
+
+# schema-qualified and dotted table names
+query IT
+SELECT id, tag FROM analytics.events AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	base
+2	opt
+
+query IT
+SELECT id, v FROM "a.b" AT (SCENARIO => 'opt');
+----
+1	opt_dot
+
+# base view through AT (SCENARIO => ...)
+query TI
+SELECT region, tot FROM demand_tot AT (SCENARIO => 'opt') ORDER BY region;
+----
+APAC	300
+EU	280
+US	200
+
+# 'main' fallback when no scenario named 'main' exists
+query II
+SELECT id, qty FROM demand AT (SCENARIO => 'main') ORDER BY id;
+----
+1	100
+2	200
+3	150
+
+# foreign catalog qualifier error
+statement ok
+ATTACH '__TEST_DIR__/tier3_foreign.db' AS fdb;
+
+statement ok
+CREATE TABLE fdb.main.demand (id INTEGER);
+
+statement error
+SELECT * FROM fdb.main.demand AT (SCENARIO => 'opt');
+----
+<REGEX>:.*
+
+statement ok
+DETACH fdb;
+
+# DuckDB AT (VERSION|TIMESTAMP => ...) does not collide with AT (SCENARIO => ...)
+statement error
+SELECT * FROM demand AT (TIMESTAMP => now());
+----
+<REGEX>:.*time travel.*
+
+# --- COMPARE SCENARIOS (<s1>, <s2>, ...) AS (<select>) -------------------------
+
+query TTI
+SELECT scenario, region, tot
+FROM (COMPARE SCENARIOS (main, opt, cons) AS (SELECT region, sum(qty) AS tot FROM demand GROUP BY region))
+ORDER BY scenario, region;
+----
+cons	EU	80
+cons	US	200
+main	EU	250
+main	US	200
+opt	APAC	300
+opt	EU	280
+opt	US	200
+
+# qualified column references inside COMPARE SCENARIOS
+query TII
+SELECT scenario, id, qty
+FROM (COMPARE SCENARIOS (main, opt) AS (SELECT demand.id, demand.qty FROM demand WHERE demand.qty > 120))
+ORDER BY scenario, id;
+----
+main	2	200
+main	3	150
+opt	1	130
+opt	2	200
+opt	3	150
+opt	4	300
+
+# CTEs inside and outside COMPARE SCENARIOS
+query TI
+WITH cmp AS (
+    COMPARE SCENARIOS (main, opt, cons) AS (
+        WITH hi AS (SELECT * FROM demand WHERE qty >= 200)
+        SELECT count(*) AS n FROM hi
+    )
+)
+SELECT scenario, n FROM cmp ORDER BY scenario;
+----
+cons	1
+main	1
+opt	2
+
+# PIVOT composability
+query TIII
+PIVOT (
+    COMPARE SCENARIOS (main, opt, cons) AS (
+        SELECT region, sum(qty) AS tot FROM demand GROUP BY region
+    )
+) ON scenario USING sum(tot)
+ORDER BY region;
+----
+APAC	NULL	NULL	300
+EU	80	250	280
+US	200	200	200
+
+# unknown scenario fails cleanly up front
+statement error
+SELECT * FROM (COMPARE SCENARIOS (main, nope) AS (SELECT * FROM demand));
+----
+<REGEX>:.*nope.*not found.*
+
+# --- IN SCENARIO <name> <select> -----------------------------------------------
+
+query II
+IN SCENARIO opt SELECT id, qty FROM demand ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+query II
+SELECT id, qty
+FROM (IN SCENARIO opt (SELECT id, qty FROM demand))
+WHERE qty > 150
+ORDER BY id;
+----
+2	200
+4	300
+
+query TI
+IN SCENARIO opt
+WITH x AS (SELECT region, sum(qty) AS tot FROM demand GROUP BY region)
+SELECT region, tot FROM x ORDER BY region;
+----
+APAC	300
+EU	280
+US	200
+
+# --- direct backing table function calls (1.5.6 & 2.0 compatibility) ----------
+
+query II
+SELECT id, qty FROM scenario_table('demand', 'opt') ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+query IT
+SELECT id, tag FROM scenario_table('analytics.events', 'opt') ORDER BY id;
+----
+1	base
+2	opt
+
+query TTI
+SELECT scenario, region, tot
+FROM scenario_compare(['main', 'opt'], 'SELECT region, sum(qty) AS tot FROM demand GROUP BY region')
+ORDER BY scenario, region;
+----
+main	EU	250
+main	US	200
+opt	APAC	300
+opt	EU	280
+opt	US	200
+
+query TI
+SELECT region, tot
+FROM scenario_eval('opt', 'SELECT region, sum(qty) AS tot FROM demand GROUP BY region')
+ORDER BY region;
+----
+APAC	300
+EU	280
+US	200
+
+# --- active non-main schema resolution (USE memory.analytics / USE s1.analytics) ---
+
+statement ok
+CREATE TABLE analytics.demand (id INTEGER PRIMARY KEY, region VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO analytics.demand VALUES (1, 'ANL', 500);
+
+statement ok
+ATTACH SCENARIO opt AS opt_s;
+
+statement ok
+INSERT INTO opt_s.analytics.demand VALUES (2, 'ANL2', 600);
+
+statement ok
+USE memory.analytics;
+
+query II
+SELECT id, qty FROM demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	500
+2	600
+
+query II
+SELECT id, qty FROM main.demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+query II
+IN SCENARIO opt SELECT id, qty FROM demand ORDER BY id;
+----
+1	500
+2	600
+
+query TII
+SELECT scenario, id, qty
+FROM (COMPARE SCENARIOS (main, opt) AS (SELECT id, qty FROM demand))
+ORDER BY scenario, id;
+----
+main	1	500
+opt	1	500
+opt	2	600
+
+statement ok
+USE opt_s.analytics;
+
+query II
+SELECT id, qty FROM demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	500
+2	600
+
+query II
+SELECT id, qty FROM main.demand AT (SCENARIO => 'opt') ORDER BY id;
+----
+1	130
+2	200
+3	150
+4	300
+
+query II
+IN SCENARIO opt SELECT id, qty FROM demand ORDER BY id;
+----
+1	500
+2	600
+
+query TII
+SELECT scenario, id, qty
+FROM (COMPARE SCENARIOS (main, opt) AS (SELECT id, qty FROM demand))
+ORDER BY scenario, id;
+----
+main	1	500
+opt	1	500
+opt	2	600
+
+statement ok
+USE memory.main;
+
+statement ok
+DETACH SCENARIO opt_s;
+
+# --- cleanup -------------------------------------------------------------------
+
+statement ok
+DROP SCENARIO opt;
+
+statement ok
+DROP SCENARIO cons;

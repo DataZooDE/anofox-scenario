@@ -16,6 +16,7 @@
 
 #include "lifecycle/scenario_lifecycle.hpp"
 
+#include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_delta.hpp"
 #include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_dml.hpp"
@@ -70,7 +71,7 @@ string QML(const T &value) {
 }
 
 Catalog &MergeHostCatalog(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioCatalog::ResolveHostCatalog(context);
 }
 
 //! Enumerate (delta table name, logical table name) pairs of a scenario
@@ -273,7 +274,12 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 		auto base_entry = dc::GetEntry<TableCatalogEntry>(*preview_base, context, schema_name, table_name,
 		                                                  OnEntryNotFound::RETURN_NULL);
 		if (!base_entry) {
-			continue; // base table vanished; scenario_merge reports the error
+			auto delta_entry = ScenarioDelta::TryGetDeltaTable(context, host, entry->scenario_id, logical_name);
+			if (delta_entry && ScenarioDelta::HasRows(context, *delta_entry)) {
+				throw InvalidInputException("Cannot preview merge of scenario '%s': base table '%s' no longer exists",
+				                            scenario_name, logical_name);
+			}
+			continue; // empty delta for a dropped table
 		}
 		auto pk_columns =
 		    ScenarioDelta::GetKeyColumns(context, host, entry->scenario_id, logical_name, *base_entry);
@@ -308,7 +314,7 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 			                        ? "d." + QM(ScenarioDelta::CountColumnName(*delta_entry))
 			                        : string("1"); // legacy delta: one copy per row
 			string payload_cols, n_cols, match_b, match_m;
-			for (auto &col : base_entry->GetColumns().Logical()) {
+			for (auto &col : base_entry->GetColumns().Physical()) {
 				auto name = QM(col.Name());
 				if (!payload_cols.empty()) {
 					payload_cols += ", ";
@@ -346,7 +352,7 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 
 		string key_expr, pk_match;
 		for (auto pk_col : pk_columns) {
-			auto &name = base_entry->GetColumn(LogicalIndex(pk_col)).Name();
+			auto &name = base_entry->GetColumns().GetColumn(PhysicalIndex(pk_col)).Name();
 			if (!key_expr.empty()) {
 				key_expr += " || '|' || ";
 				pk_match += " AND ";
@@ -360,17 +366,17 @@ unique_ptr<TableRef> MergePreviewBindReplace(ClientContext &context, TableFuncti
 			string mat_match, drift_columns;
 			unordered_set<idx_t> pk_set(pk_columns.begin(), pk_columns.end());
 			for (auto pk_col : pk_columns) {
-				auto &name = base_entry->GetColumn(LogicalIndex(pk_col)).Name();
+				auto &name = base_entry->GetColumns().GetColumn(PhysicalIndex(pk_col)).Name();
 				if (!mat_match.empty()) {
 					mat_match += " AND ";
 				}
 				mat_match += "m." + QM(name) + " = d." + QM(name);
 			}
-			for (idx_t col = 0; col < base_entry->GetColumns().LogicalColumnCount(); col++) {
+			for (idx_t col = 0; col < base_entry->GetColumns().PhysicalColumnCount(); col++) {
 				if (pk_set.find(col) != pk_set.end()) {
 					continue;
 				}
-				auto &name = base_entry->GetColumn(LogicalIndex(col)).Name();
+				auto &name = base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Name();
 				if (!drift_columns.empty()) {
 					drift_columns += " OR ";
 				}
@@ -702,7 +708,7 @@ bool MergeIntoForeignBase(ClientContext &context, Catalog &host, const ScenarioR
 
 		// payload column list, delta side
 		string payload_cols;
-		for (auto &col : base_entry->GetColumns().Logical()) {
+		for (auto &col : base_entry->GetColumns().Physical()) {
 			if (!payload_cols.empty()) {
 				payload_cols += ", ";
 			}
@@ -724,7 +730,7 @@ bool MergeIntoForeignBase(ClientContext &context, Catalog &host, const ScenarioR
 			// column, so copies cannot be picked by rowid on such tables
 			bool rowid_shadowed = false;
 			string cols, b_cols, n_cols, match_b, match_m;
-			for (auto &col : base_entry->GetColumns().Logical()) {
+			for (auto &col : base_entry->GetColumns().Physical()) {
 				if (StringUtil::CIEquals(dc::Str(col.Name()), "rowid")) {
 					rowid_shadowed = true;
 				}
@@ -828,7 +834,7 @@ bool MergeIntoForeignBase(ClientContext &context, Catalog &host, const ScenarioR
 		unordered_set<idx_t> pk_set(pk_columns.begin(), pk_columns.end());
 		string pk_match_b, pk_match_b2, pk_match_m, pk_match_c, pk_list, key_expr, drift_columns;
 		for (auto pk_col : pk_columns) {
-			auto &name = base_entry->GetColumn(LogicalIndex(pk_col)).Name();
+			auto &name = base_entry->GetColumns().GetColumn(PhysicalIndex(pk_col)).Name();
 			if (!pk_match_b.empty()) {
 				pk_match_b += " AND ";
 				pk_match_b2 += " AND ";
@@ -844,11 +850,11 @@ bool MergeIntoForeignBase(ClientContext &context, Catalog &host, const ScenarioR
 			pk_list += "d." + QM(name);
 			key_expr += "CAST(d." + QM(name) + " AS VARCHAR)";
 		}
-		for (idx_t col = 0; col < base_entry->GetColumns().LogicalColumnCount(); col++) {
+		for (idx_t col = 0; col < base_entry->GetColumns().PhysicalColumnCount(); col++) {
 			if (pk_set.find(col) != pk_set.end()) {
 				continue;
 			}
-			auto &name = base_entry->GetColumn(LogicalIndex(col)).Name();
+			auto &name = base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Name();
 			if (!drift_columns.empty()) {
 				drift_columns += " OR ";
 			}
@@ -916,7 +922,7 @@ static void RegisterDeletedBaseRows(ClientContext &context, DuckTableEntry &base
 	auto &base_storage = base_duck.GetStorage();
 	auto &transaction = DuckTransaction::Get(context, base_duck.catalog);
 	vector<StorageIndex> all_cols;
-	for (idx_t i = 0; i < base_duck.GetColumns().LogicalColumnCount(); i++) {
+	for (idx_t i = 0; i < base_duck.GetColumns().PhysicalColumnCount(); i++) {
 		all_cols.emplace_back(i);
 	}
 	idx_t offset = 0;
@@ -1170,10 +1176,21 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 				}
 				return key;
 			};
+			auto display_key_of = [&](const MergeRow &row) {
+				string out;
+				for (idx_t i = 0; i < payload_key_positions.size(); i++) {
+					if (i > 0) {
+						out += "|";
+					}
+					auto &value = row.payload[payload_key_positions[i]];
+					out += value.IsNull() ? string("NULL") : value.ToString();
+				}
+				return out;
+			};
 			for (auto &row : rows) {
 				wanted.insert(key_of(row));
 			}
-			auto column_count = base_entry->GetColumns().LogicalColumnCount();
+			auto column_count = base_entry->GetColumns().PhysicalColumnCount();
 			vector<StorageIndex> base_cols;
 			vector<LogicalType> base_scan_types;
 			base_cols.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
@@ -1183,7 +1200,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			// compare the current base row with the snapshot / the delta row
 			for (idx_t col = 0; col < column_count; col++) {
 				base_cols.emplace_back(col);
-				base_scan_types.push_back(base_entry->GetColumn(LogicalIndex(col)).Type());
+				base_scan_types.push_back(base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 			}
 			for (auto pk_col : pk_columns) {
 				key_positions.push_back(1 + pk_col);
@@ -1223,7 +1240,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 					vector<idx_t> mat_key_positions;
 					for (idx_t col = 0; col < column_count; col++) {
 						mat_cols.emplace_back(col);
-						mat_types.push_back(base_entry->GetColumn(LogicalIndex(col)).Type());
+						mat_types.push_back(base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 					}
 					for (auto pk_col : pk_columns) {
 						mat_key_positions.push_back(pk_col);
@@ -1246,11 +1263,36 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			// In-place updates (#54): DuckDB refuses deleting a row other rows
 			// reference by FOREIGN KEY, so an update that keeps the key and every
 			// index-backed column (PK, UNIQUE, FK) is applied as an UPDATE of the
-			// remaining columns; anything else is a delete + append. Tables with
-			// generated columns always take the delete + append path.
-			vector<PhysicalIndex> in_place_columns; // non-indexed physical columns
+			// remaining scalar/struct columns (DuckDB does not support in-place
+			// updates of LIST/ARRAY/MAP columns); anything else is delete + append.
+			std::function<bool(const LogicalType &)> type_supports_in_place = [&](const LogicalType &t) -> bool {
+				switch (t.id()) {
+				case LogicalTypeId::LIST:
+				case LogicalTypeId::MAP:
+				case LogicalTypeId::ARRAY:
+					return false;
+				case LogicalTypeId::STRUCT:
+					for (auto &child : StructType::GetChildTypes(t)) {
+						if (!type_supports_in_place(child.second)) {
+							return false;
+						}
+					}
+					return true;
+				case LogicalTypeId::UNION:
+					for (idx_t i = 0; i < UnionType::GetMemberCount(t); i++) {
+						if (!type_supports_in_place(UnionType::GetMemberType(t, i))) {
+							return false;
+						}
+					}
+					return true;
+				default:
+					return true;
+				}
+			};
+			vector<PhysicalIndex> in_place_columns; // non-indexed, in-place-updatable physical columns
+			vector<idx_t> non_inplace_columns;      // physical columns that force delete + append if changed
 			bool in_place_possible = true;
-			unordered_set<idx_t> indexed_columns;   // logical ids
+			unordered_set<idx_t> indexed_columns;   // physical ids
 			for (auto &col : base_entry->GetColumns().Logical()) {
 				if (col.Generated()) {
 					in_place_possible = false;
@@ -1265,8 +1307,13 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 					    }
 				    });
 				for (idx_t col = 0; col < column_count; col++) {
-					if (indexed_columns.find(col) == indexed_columns.end()) {
+					if (indexed_columns.find(col) != indexed_columns.end()) {
+						continue;
+					}
+					if (type_supports_in_place(base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Type())) {
 						in_place_columns.emplace_back(col);
+					} else {
+						non_inplace_columns.push_back(col);
 					}
 				}
 			}
@@ -1275,6 +1322,11 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 					return false;
 				}
 				for (auto col : indexed_columns) {
+					if (col >= base_row.size() || ValueOperations::DistinctFrom(base_row[col], new_row[col])) {
+						return false;
+					}
+				}
+				for (auto col : non_inplace_columns) {
 					if (col >= base_row.size() || ValueOperations::DistinctFrom(base_row[col], new_row[col])) {
 						return false;
 					}
@@ -1314,7 +1366,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 						throw ConstraintException(
 						    "Cannot merge scenario '%s': the base changed underneath it (e.g. key %s of table "
 						    "'%s'). Rerun with on_conflict := 'ours' (scenario wins) or 'theirs' (base wins)",
-						    dc::Str(bind_data.name), key, logical_name);
+						    dc::Str(bind_data.name), display_key_of(row), logical_name);
 					}
 					if (bind_data.policy == MergeConflictPolicy::THEIRS) {
 						continue; // base wins: drop the delta row
@@ -1388,7 +1440,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			if (!update_rows.empty() && !in_place_columns.empty()) {
 				vector<LogicalType> update_types;
 				for (auto &col : in_place_columns) {
-					update_types.push_back(base_entry->GetColumn(LogicalIndex(col.index)).Type());
+					update_types.push_back(base_entry->GetColumns().GetColumn(PhysicalIndex(col.index)).Type());
 				}
 				auto update_state = base_storage.InitializeUpdate(base_duck, context, base_constraints);
 				idx_t offset = 0;
@@ -1413,30 +1465,132 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 				}
 			}
 
-			// appends
+			// appends (for self-referencing FKs, order parents before children
+			// and flush each depth level separately so local indexes see parents)
 			if (!append_rows.empty()) {
-				DataChunk append_chunk;
-				append_chunk.Initialize(Allocator::Get(context), base_storage.GetTypes());
-				idx_t count = 0;
-				auto flush = [&]() {
-					if (count == 0) {
-						return;
+				auto serialize_cols = [&](const vector<Value> &payload, const vector<idx_t> &cols) {
+					string out;
+					bool has_null = false;
+					for (auto col : cols) {
+						if (payload[col].IsNull()) {
+							has_null = true;
+							break;
+						}
+						auto str = payload[col].ToString();
+						out += to_string(str.size()) + ":" + str;
 					}
-					append_chunk.SetChildCardinality(count);
-					base_storage.LocalAppend(base_duck, context, append_chunk, base_constraints);
-					append_chunk.Reset();
-					count = 0;
+					return has_null ? string() : out;
 				};
-				for (auto row_idx : append_rows) {
-					auto &row = rows[row_idx];
-					for (idx_t col = 0; col < row.payload.size(); col++) {
-						append_chunk.data[col].SetValue(count, row.payload[col]);
+				struct SelfFk {
+					vector<idx_t> fk_cols;
+					vector<idx_t> pk_cols;
+				};
+				vector<SelfFk> self_fks;
+				for (auto &constraint : base_entry->GetConstraints()) {
+					if (constraint->type != ConstraintType::FOREIGN_KEY) {
+						continue;
 					}
-					if (++count == STANDARD_VECTOR_SIZE) {
-						flush();
+					auto &fk = constraint->Cast<ForeignKeyConstraint>();
+					if (fk.info.type != ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE &&
+					    fk.info.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
+						continue;
+					}
+					string fk_schema = dc::Str(fk.info.schema);
+					if (fk_schema.empty()) {
+						fk_schema = schema_name;
+					}
+					if (!StringUtil::CIEquals(dc::Str(fk.info.table), table_name) ||
+					    !StringUtil::CIEquals(fk_schema, schema_name)) {
+						continue;
+					}
+					if (fk.fk_columns.size() != fk.pk_columns.size() || fk.fk_columns.empty()) {
+						continue;
+					}
+					SelfFk sfk;
+					for (auto &name : fk.fk_columns) {
+						sfk.fk_cols.push_back(base_entry->GetColumn(name).Physical().index);
+					}
+					for (auto &name : fk.pk_columns) {
+						sfk.pk_cols.push_back(base_entry->GetColumn(name).Physical().index);
+					}
+					self_fks.push_back(std::move(sfk));
+				}
+
+				vector<vector<idx_t>> append_batches;
+				if (self_fks.empty() || append_rows.size() == 1) {
+					append_batches.push_back(append_rows);
+				} else {
+					unordered_set<string> pending_pks;
+					for (auto row_idx : append_rows) {
+						for (auto &sfk : self_fks) {
+							auto pk_s = serialize_cols(rows[row_idx].payload, sfk.pk_cols);
+							if (!pk_s.empty()) {
+								pending_pks.insert(pk_s);
+							}
+						}
+					}
+					vector<idx_t> remaining = append_rows;
+					while (!remaining.empty()) {
+						vector<idx_t> level;
+						vector<idx_t> next_remaining;
+						for (auto row_idx : remaining) {
+							bool blocked = false;
+							for (auto &sfk : self_fks) {
+								auto fk_s = serialize_cols(rows[row_idx].payload, sfk.fk_cols);
+								if (fk_s.empty()) {
+									continue;
+								}
+								auto pk_s = serialize_cols(rows[row_idx].payload, sfk.pk_cols);
+								if (fk_s != pk_s && pending_pks.count(fk_s) > 0) {
+									blocked = true;
+									break;
+								}
+							}
+							if (blocked) {
+								next_remaining.push_back(row_idx);
+							} else {
+								level.push_back(row_idx);
+							}
+						}
+						if (level.empty()) {
+							// cycle: append remainder together
+							append_batches.push_back(std::move(next_remaining));
+							break;
+						}
+						for (auto row_idx : level) {
+							for (auto &sfk : self_fks) {
+								pending_pks.erase(serialize_cols(rows[row_idx].payload, sfk.pk_cols));
+							}
+						}
+						append_batches.push_back(std::move(level));
+						remaining = std::move(next_remaining);
 					}
 				}
-				flush();
+
+				DataChunk append_chunk;
+				append_chunk.Initialize(Allocator::Get(context), base_storage.GetTypes());
+				for (auto &batch_rows : append_batches) {
+					idx_t count = 0;
+					auto flush = [&]() {
+						if (count == 0) {
+							return;
+						}
+						append_chunk.SetChildCardinality(count);
+						base_storage.LocalAppend(base_duck, context, append_chunk, base_constraints);
+						append_chunk.Reset();
+						count = 0;
+					};
+					for (auto row_idx : batch_rows) {
+						auto &row = rows[row_idx];
+						for (idx_t col = 0; col < row.payload.size(); col++) {
+							append_chunk.data[col].SetValue(count, row.payload[col]);
+						}
+						if (++count == STANDARD_VECTOR_SIZE) {
+							flush();
+						}
+					}
+					flush();
+				}
 			}
 			if (!append_rows.empty() || !base_rows_to_delete.empty() || !update_rows.empty()) {
 				tables_changed++;
@@ -1463,7 +1617,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			for (auto &net_pair : nets) {
 				any_negative = any_negative || net_pair.second.net < 0;
 			}
-			auto column_count = base_entry->GetColumns().LogicalColumnCount();
+			auto column_count = base_entry->GetColumns().PhysicalColumnCount();
 			if (any_negative) {
 				// negative nets: collect the base copies of each deleted value
 				vector<StorageIndex> base_cols;
@@ -1474,7 +1628,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 				for (idx_t col = 0; col < column_count; col++) {
 					value_positions.push_back(base_cols.size());
 					base_cols.emplace_back(col);
-					base_scan_types.push_back(base_entry->GetColumn(LogicalIndex(col)).Type());
+					base_scan_types.push_back(base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 				}
 				ScenarioDelta::ScanTableRows(context, base_duck, std::move(base_cols), base_scan_types,
 				                             [&](DataChunk &chunk, idx_t row) {
@@ -1496,7 +1650,7 @@ void MergeExecute(ClientContext &context, TableFunctionInput &data, DataChunk &o
 						for (idx_t col = 0; col < column_count; col++) {
 							mat_positions.push_back(col);
 							mat_cols.emplace_back(col);
-							mat_types.push_back(base_entry->GetColumn(LogicalIndex(col)).Type());
+							mat_types.push_back(base_entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 						}
 						ScenarioDelta::ScanTableRows(context, *mat_entry, std::move(mat_cols), mat_types,
 						                             [&](DataChunk &chunk, idx_t row) {

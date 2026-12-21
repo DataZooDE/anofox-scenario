@@ -6,11 +6,14 @@
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -28,6 +31,9 @@ void ValidateScenarioName(const string &name) {
 	if (name.empty()) {
 		throw InvalidInputException("Scenario name cannot be empty");
 	}
+	if (StringUtil::CIEquals(name, "main")) {
+		throw InvalidInputException("Scenario name 'main' is reserved for the base database");
+	}
 	if (name.size() > 63) {
 		throw InvalidInputException("Scenario name '%s' exceeds the maximum length of 63 characters", name);
 	}
@@ -43,7 +49,7 @@ void ValidateScenarioName(const string &name) {
 }
 
 Catalog &GetHostCatalog(ClientContext &context) {
-	return Catalog::GetCatalog(context, DatabaseManager::GetDefaultDatabase(context));
+	return ScenarioCatalog::ResolveHostCatalog(context);
 }
 
 struct LifecycleBindData : public TableFunctionData {
@@ -61,6 +67,10 @@ struct LifecycleBindData : public TableFunctionData {
 	//! materialized snapshots of scenario_merge (snapshot :=): copy only the
 	//! tables and macros of these base schemas (empty = all)
 	vector<string> only_schemas;
+	//! scenario_create_attach: attached catalog alias (empty = scenario name)
+	string alias;
+	//! scenario_drop: return false instead of throwing when scenario is missing
+	bool if_exists = false;
 };
 
 struct LifecycleGlobalState : public GlobalTableFunctionState {
@@ -83,22 +93,68 @@ void ParseKeyColumnsParam(const Value &value, map<string, vector<string>> &out) 
 	}
 }
 
-//! Shared typo-safety checks for a declared key against its base table
-void ValidateDeclaredKey(const TableCatalogEntry &base_table, const vector<string> &columns) {
+//! Shared typo-safety & uniqueness checks for a declared key against its base table
+void ValidateDeclaredKey(ClientContext &context, const TableCatalogEntry &base_table, const vector<string> &columns) {
 	auto table_name = ScenarioDelta::LogicalName(base_table);
 	if (base_table.HasPrimaryKey()) {
 		throw InvalidInputException("key_columns declared for table '%s', but it already has a PRIMARY KEY",
 		                            table_name);
 	}
 	case_insensitive_set_t seen;
+	vector<idx_t> phys_cols;
 	for (auto &column_name : columns) {
 		if (!base_table.ColumnExists(dc::Ident(column_name))) {
 			throw InvalidInputException("key_columns for table '%s': column '%s' does not exist", table_name,
 			                            column_name);
 		}
+		auto &col = base_table.GetColumn(dc::Ident(column_name));
+		if (col.Generated()) {
+			throw InvalidInputException("key_columns for table '%s': generated column '%s' cannot be used as a key",
+			                            table_name, column_name);
+		}
 		if (!seen.insert(column_name).second) {
 			throw InvalidInputException("key_columns for table '%s': column '%s' is listed twice", table_name,
 			                            column_name);
+		}
+		phys_cols.push_back(col.Physical().index);
+	}
+	if (base_table.IsDuckTable()) {
+		auto &base_duck = base_table.Cast<DuckTableEntry>();
+		vector<StorageIndex> scan_cols;
+		vector<LogicalType> scan_types;
+		vector<idx_t> key_positions;
+		for (idx_t k = 0; k < phys_cols.size(); k++) {
+			scan_cols.emplace_back(phys_cols[k]);
+			scan_types.push_back(base_table.GetColumns().GetColumn(PhysicalIndex(phys_cols[k])).Type());
+			key_positions.push_back(k);
+		}
+		unordered_set<string> seen_keys;
+		bool has_null = false;
+		bool has_dup = false;
+		ScenarioDelta::ScanTableRows(context, const_cast<DuckTableEntry &>(base_duck), std::move(scan_cols),
+		                             scan_types, [&](DataChunk &chunk, idx_t row) {
+			                             for (auto pos : key_positions) {
+				                             if (chunk.GetValue(pos, row).IsNull()) {
+					                             has_null = true;
+					                             return false;
+				                             }
+			                             }
+			                             if (!seen_keys.insert(ScenarioDelta::MakeKey(chunk, row, key_positions))
+			                                      .second) {
+				                             has_dup = true;
+				                             return false;
+			                             }
+			                             return true;
+		                             });
+		if (has_null) {
+			throw ConstraintException(
+			    "key_columns for table '%s': base table contains NULL values in declared key (%s)", table_name,
+			    StringUtil::Join(columns, ", "));
+		}
+		if (has_dup) {
+			throw ConstraintException(
+			    "key_columns for table '%s': base table contains duplicate values in declared key (%s)", table_name,
+			    StringUtil::Join(columns, ", "));
 		}
 	}
 }
@@ -155,11 +211,16 @@ unique_ptr<FunctionData> LifecycleBind(TableFunctionBindInput &input, vector<Log
 			result->base_catalog = param.second.GetValue<string>();
 		} else if (param.first == "key_columns") {
 			ParseKeyColumnsParam(param.second, result->key_columns);
+		} else if (param.first == "alias") {
+			result->alias = param.second.GetValue<string>();
+		} else if (param.first == "if_exists") {
+			result->if_exists = BooleanValue::Get(param.second);
 		}
 	}
 	if (!result->base_catalog.empty() && (result->mode == "materialized" || !result->from_scenario.empty())) {
 		throw NotImplementedException(
-		    "base := '<catalog>' cannot be combined with materialized mode or branching yet (planned)");
+		    "base := '<catalog>' cannot be combined with materialized mode or branching: a branch inherits its "
+		    "parent's base catalog, and a DuckLake base is already snapshot-pinned");
 	}
 	if (!result->from_scenario.empty() && result->mode == "materialized") {
 		throw InvalidInputException(
@@ -189,6 +250,22 @@ void LifecycleExecute(ClientContext &context, TableFunctionInput &data, DataChun
 	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
 	VERB(context, bind_data);
 	output.data[0].SetValue(0, Value::BOOLEAN(true));
+	output.SetChildCardinality(1);
+	state.done = true;
+}
+
+//! Run a boolean-returning verb once, emitting its boolean result.
+template <bool (*VERB)(ClientContext &, const LifecycleBindData &)>
+void LifecycleExecuteResult(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LifecycleGlobalState>();
+	if (state.done) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	auto &bind_data = data.bind_data->Cast<LifecycleBindData>();
+	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
+	bool result = VERB(context, bind_data);
+	output.data[0].SetValue(0, Value::BOOLEAN(result));
 	output.SetChildCardinality(1);
 	state.done = true;
 }
@@ -282,24 +359,6 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 		}
 		base_tables = std::move(in_scope);
 	}
-	for (auto &declared : bind_data.key_columns) {
-		bool table_found = false;
-		for (auto &base_table : base_tables) {
-			if (ScenarioDelta::LogicalName(base_table.get()) != declared.first) {
-				continue;
-			}
-			table_found = true;
-			ValidateDeclaredKey(base_table.get(), declared.second);
-			if (parent && base_catalog) {
-				// a branch of a lake-based parent keeps the parent's pin
-				ValidateDeclaredKeyPinned(context, *base_catalog, base_table.get(), parent->name,
-				                          parent->created_at);
-			}
-		}
-		if (!table_found) {
-			throw InvalidInputException("key_columns declared for unknown table '%s'", declared.first);
-		}
-	}
 	// The row identity a branch records: the parent's declared keys, plus the
 	// child's own declarations for tables the parent has not pinned yet. A
 	// branch inherits the parent's identity (its delta rows are copied
@@ -307,24 +366,40 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 	auto declared_keys = parent ? ScenarioRegistry::ListDeclaredKeys(context, host_catalog, parent->scenario_id)
 	                            : map<string, vector<string>>();
 	for (auto &declared : bind_data.key_columns) {
-		bool differs = false;
-		auto inherited = declared_keys.find(declared.first);
-		if (inherited != declared_keys.end()) {
-			differs = inherited->second != declared.second;
-		} else if (parent) {
-			auto parent_delta =
-			    ScenarioDelta::TryGetDeltaTable(context, host_catalog, parent->scenario_id, declared.first);
-			// a keyed delta carries the declared key as its PK; a bag delta
-			// (no PK) is keyless, which no declaration matches
-			differs = parent_delta && DeltaKeyNames(*parent_delta) != declared.second;
+		bool table_found = false;
+		for (auto &base_table : base_tables) {
+			if (ScenarioDelta::LogicalName(base_table.get()) != declared.first) {
+				continue;
+			}
+			table_found = true;
+			bool differs = false;
+			auto inherited = declared_keys.find(declared.first);
+			if (inherited != declared_keys.end()) {
+				differs = inherited->second != declared.second;
+			} else if (parent) {
+				auto parent_delta =
+				    ScenarioDelta::TryGetDeltaTable(context, host_catalog, parent->scenario_id, declared.first);
+				// a keyed delta carries the declared key as its PK; a bag delta
+				// (no PK) is keyless, which no declaration matches
+				differs = parent_delta && DeltaKeyNames(*parent_delta) != declared.second;
+			}
+			if (differs) {
+				throw InvalidInputException(
+				    "key_columns for table '%s' differ from the parent scenario's declared key - branches "
+				    "inherit the parent's row identity",
+				    declared.first);
+			}
+			ValidateDeclaredKey(context, base_table.get(), declared.second);
+			if (parent && base_catalog) {
+				// a branch of a lake-based parent keeps the parent's pin
+				ValidateDeclaredKeyPinned(context, *base_catalog, base_table.get(), parent->name,
+				                          parent->created_at);
+			}
+			declared_keys[declared.first] = declared.second;
 		}
-		if (differs) {
-			throw InvalidInputException(
-			    "key_columns for table '%s' differ from the parent scenario's declared key - branches "
-			    "inherit the parent's row identity",
-			    declared.first);
+		if (!table_found) {
+			throw InvalidInputException("key_columns declared for unknown table '%s'", declared.first);
 		}
-		declared_keys[declared.first] = declared.second;
 	}
 
 	ScenarioRegistryEntry entry;
@@ -452,10 +527,13 @@ void DropDeltaTables(ClientContext &context, Catalog &host_catalog, int64_t scen
 	}
 }
 
-void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data) {
+bool ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data) {
 	auto &host_catalog = GetHostCatalog(context);
 	auto entry = ScenarioRegistry::Lookup(context, host_catalog, bind_data.name);
 	if (!entry) {
+		if (bind_data.if_exists) {
+			return false;
+		}
 		throw InvalidInputException("Scenario '%s' not found", dc::Str(bind_data.name));
 	}
 	ThrowIfAttached(context, bind_data.name);
@@ -470,6 +548,35 @@ void ScenarioDropVerb(ClientContext &context, const LifecycleBindData &bind_data
 	ScenarioMacros::DeleteAll(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::DeleteDeclaredKeys(context, host_catalog, entry->scenario_id);
 	ScenarioRegistry::Delete(context, host_catalog, entry->scenario_id);
+	return true;
+}
+
+void ScenarioCreateAttachExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LifecycleGlobalState>();
+	if (state.done) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw TransactionException(
+		    "CREATE SCENARIO ... ATTACH requires autocommit (run outside an explicit transaction)");
+	}
+	auto &bind_data = data.bind_data->Cast<LifecycleBindData>();
+	ScenarioRegistry::ThrowIfHostReadOnly(GetHostCatalog(context), bind_data.name);
+	ScenarioCreateVerb(context, bind_data);
+
+	AttachInfo attach_info;
+	attach_info.path = bind_data.name;
+	const string &alias = bind_data.alias.empty() ? bind_data.name : bind_data.alias;
+	attach_info.name = dc::Ident(alias);
+	attach_info.options["type"] = Value("scenario");
+
+	AttachOptions attach_options(attach_info.options, DBConfig::GetConfig(context).options.access_mode);
+	DatabaseManager::Get(context).AttachDatabase(context, attach_info, attach_options);
+
+	output.data[0].SetValue(0, Value::BOOLEAN(true));
+	output.SetChildCardinality(1);
+	state.done = true;
 }
 
 void ScenarioFreezeVerb(ClientContext &context, const LifecycleBindData &bind_data) {
@@ -583,7 +690,7 @@ void ScenarioRefreshExecute(ClientContext &context, TableFunctionInput &data, Da
 					continue;
 				}
 				table_found = true;
-				ValidateDeclaredKey(base_table.get(), declared.second);
+				ValidateDeclaredKey(context, base_table.get(), declared.second);
 				ValidateDeclaredKeyPinned(context, *base_source, base_table.get(), bind_data.name, entry->created_at);
 				if (ScenarioDelta::TryGetDeltaTable(context, host_catalog, entry->scenario_id, declared.first)) {
 					throw InvalidInputException("key_columns declared for table '%s', but scenario '%s' already "
@@ -679,14 +786,18 @@ void ScenarioListExecute(ClientContext &context, TableFunctionInput &data, DataC
 	output.SetChildCardinality(count);
 }
 
-TableFunctionSet MakeVerbSet(const string &name, table_function_t function, bool is_create) {
+TableFunctionSet MakeVerbSet(const string &name, table_function_t function, bool is_create,
+                               bool with_alias = false) {
 	TableFunctionSet set(dc::FunctionName(name));
-	auto add_create_parameters = [](TableFunction &fn) {
+	auto add_create_parameters = [with_alias](TableFunction &fn) {
 		dc::AddNamedParameter(fn, "mode", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "from_scenario", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "base", LogicalType::VARCHAR);
 		dc::AddNamedParameter(fn, "key_columns",
 		                      LogicalType::MAP(LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)));
+		if (with_alias) {
+			dc::AddNamedParameter(fn, "alias", LogicalType::VARCHAR);
+		}
 	};
 	TableFunction one_arg({LogicalType::VARCHAR}, function, LifecycleBindWrapper, LifecycleInit);
 	dc::NameParameters(one_arg, {"scenario"});
@@ -770,7 +881,7 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		// against, even though the name list above also spans the named parameters.
 		CreateTableFunctionInfo info(MakeVerbSet("scenario_create", LifecycleExecute<ScenarioCreateVerb>, true));
 		const string create_doc =
-		    "Register a scenario. 'materialized' mode copies every base table, the default 'delta' mode "
+		    "Register a scenario. 'materialized' mode copies every base table and base macro, the default 'delta' mode "
 		    "stores only what changed; from_scenario branches off an existing scenario; base uses another "
 		    "attached catalog; key_columns declares row identity for tables without a primary key.";
 		info.descriptions.push_back(ScenarioDoc(
@@ -782,10 +893,37 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		    {LogicalType::VARCHAR, LogicalType::VARCHAR}));
 		loader.RegisterFunction(std::move(info));
 	}
-	RegisterVerb(loader, MakeVerbSet("scenario_drop", LifecycleExecute<ScenarioDropVerb>, false),
-	             "Remove a scenario and its delta or materialized tables. Refuses while the scenario is "
-	             "attached or while branches of it still exist.",
-	             "CALL scenario_drop('price_increase_eu');");
+	{
+		CreateTableFunctionInfo info(MakeVerbSet(
+		    "scenario_create_attach", DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, ScenarioCreateAttachExecute), true, true));
+		const string create_attach_doc =
+		    "Register a scenario and immediately attach it in the current session (autocommit-only). Accepts the "
+		    "same options as scenario_create plus alias to choose the attached catalog name.";
+		info.descriptions.push_back(ScenarioDoc(
+		    create_attach_doc, {"CALL scenario_create_attach('optimistic', alias := 'opt');"},
+		    {"scenario", "alias", "key_columns", "base", "from_scenario", "mode"}, {LogicalType::VARCHAR}));
+		info.descriptions.push_back(ScenarioDoc(
+		    create_attach_doc,
+		    {"CALL scenario_create_attach('price_increase', 'Analyzing 10% price increase', alias := 'pi');"},
+		    {"scenario", "description", "alias", "key_columns", "base", "from_scenario", "mode"},
+		    {LogicalType::VARCHAR, LogicalType::VARCHAR}));
+		loader.RegisterFunction(std::move(info));
+	}
+	{
+		TableFunction drop_fn("scenario_drop", {LogicalType::VARCHAR},
+		                      DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, LifecycleExecuteResult<ScenarioDropVerb>),
+		                      LifecycleBindWrapper, LifecycleInit);
+		dc::NameParameters(drop_fn, {"scenario"});
+		dc::AddNamedParameter(drop_fn, "if_exists", LogicalType::BOOLEAN);
+		CreateTableFunctionInfo info(std::move(drop_fn));
+		info.descriptions.push_back(ScenarioDoc(
+		    "Remove a scenario and its delta or materialized tables. Returns false instead of throwing when "
+		    "if_exists := true and the scenario does not exist; still refuses while attached or while branches "
+		    "still exist.",
+		    {"CALL scenario_drop('price_increase_eu');", "CALL scenario_drop('price_increase_eu', if_exists := true);"},
+		    {"scenario", "if_exists"}, {LogicalType::VARCHAR}));
+		loader.RegisterFunction(std::move(info));
+	}
 	RegisterVerb(loader, MakeVerbSet("scenario_freeze", LifecycleExecute<ScenarioFreezeVerb>, false),
 	             "Reject writes to a scenario while leaving reads working; a frozen materialized scenario "
 	             "is a snapshot.",
@@ -800,7 +938,7 @@ void ScenarioLifecycle::RegisterFunctions(ExtensionLoader &loader) {
 		                                           DATAZOO_GUARD(ANOFOX_SCENARIO_BANNER, ScenarioListBind),
 		                                           ScenarioListInit));
 		info.descriptions.push_back(ScenarioDoc(
-		    "List every registered scenario as (scenario_id, name, mode, frozen, parent, created_at, description).",
+		    "List every registered scenario as (scenario_id, name, mode, frozen, parent, created_at, description, merged_at).",
 		    {"SELECT * FROM scenario_list();"}));
 		loader.RegisterFunction(std::move(info));
 	}

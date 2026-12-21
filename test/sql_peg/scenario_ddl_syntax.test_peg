@@ -1,0 +1,419 @@
+# name: test/sql_peg/scenario_ddl_syntax.test_peg
+# description: R2: Tier 1 scenario DDL syntax, autocommit CREATE ... ATTACH, USE SCENARIO unwrapping, and composable SHOW SCENARIOS
+# group: [anofox_scenario]
+
+require anofox_scenario
+
+statement ok
+SET active_grammar_extensions = ['scenario'];
+
+# --- base setup ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE forecast (id INTEGER PRIMARY KEY, region VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO forecast VALUES (1, 'EU', 100), (2, 'US', 200);
+
+statement ok
+CREATE TABLE events (session_id INTEGER, seq INTEGER, msg VARCHAR);
+
+statement ok
+INSERT INTO events VALUES (1, 1, 'a'), (1, 2, 'b');
+
+statement ok
+CREATE TABLE "log.lines" (msg VARCHAR);
+
+statement ok
+CREATE SCHEMA analytics;
+
+statement ok
+CREATE TABLE analytics.clicks (id INTEGER, url VARCHAR);
+
+statement ok
+ATTACH '__TEST_DIR__/ddl_ext.db' AS ext;
+
+statement ok
+CREATE TABLE ext.main.t (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO ext.main.t VALUES (1, 'x');
+
+# --- CREATE SCENARIO variants (transactional) ----------------------------------
+
+statement ok
+CREATE SCENARIO s_plain;
+
+statement ok
+CREATE SCENARIO s_comment COMMENT 'Q3 upside';
+
+statement ok
+CREATE MATERIALIZED SCENARIO s_mat COMMENT 'snapshot';
+
+statement ok
+CREATE SCENARIO s_branch FROM s_plain COMMENT 'child';
+
+statement ok
+CREATE SCENARIO s_keys WITH KEYS (events (session_id, seq), "log.lines" (msg), analytics.clicks (id)) COMMENT 'keyed';
+
+statement ok
+CREATE SCENARIO s_over OVER ext COMMENT 'cross-catalog';
+
+query TTTTT
+SELECT name, mode, frozen, parent, description FROM (SHOW SCENARIOS) ORDER BY name;
+----
+s_branch	delta	false	s_plain	child
+s_comment	delta	false	NULL	Q3 upside
+s_keys	delta	false	NULL	keyed
+s_mat	materialized	false	NULL	snapshot
+s_over	delta	false	NULL	cross-catalog
+s_plain	delta	false	NULL	NULL
+
+# non-ATTACH CREATE SCENARIO is transactional
+statement ok
+BEGIN;
+
+statement ok
+CREATE SCENARIO s_rb COMMENT 'rolled back';
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM (SHOW SCENARIOS) WHERE name = 's_rb';
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE SCENARIO s_cm;
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM (SHOW SCENARIOS) WHERE name = 's_cm';
+----
+1
+
+statement ok
+DROP SCENARIO s_cm;
+
+# --- CREATE SCENARIO parser / validation errors --------------------------------
+
+statement error
+CREATE SCENARIO bad_dup_comment COMMENT 'a' COMMENT 'b';
+----
+<REGEX>:.*COMMENT.*
+
+statement error
+CREATE SCENARIO bad_dup_from FROM s_plain FROM s_comment;
+----
+<REGEX>:.*FROM.*
+
+statement error
+CREATE SCENARIO bad_from_over FROM s_plain OVER ext;
+----
+<REGEX>:.*
+
+statement error
+CREATE SCENARIO bad_dup_keys WITH KEYS (events (session_id)) WITH KEYS (events (seq));
+----
+<REGEX>:.*WITH KEYS.*
+
+statement error
+CREATE SCENARIO bad_cat_qual WITH KEYS (memory.main.events (session_id));
+----
+<REGEX>:.*Catalog qualifiers are not permitted.*
+
+# --- autocommit-only CREATE ... ATTACH -----------------------------------------
+
+statement ok
+BEGIN;
+
+statement error
+CREATE SCENARIO s_tx_att ATTACH;
+----
+<REGEX>:.*requires autocommit.*
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM (SHOW SCENARIOS) WHERE name = 's_tx_att';
+----
+0
+
+statement ok
+CREATE SCENARIO s_att ATTACH;
+
+query I
+SELECT count(*) FROM s_att.forecast;
+----
+2
+
+statement ok
+CREATE MATERIALIZED SCENARIO s_mat_att COMMENT 'mat attach' ATTACH AS m_alias;
+
+# materialized attachment is isolated from later base writes
+statement ok
+INSERT INTO forecast VALUES (3, 'APAC', 300);
+
+query II
+SELECT (SELECT count(*) FROM m_alias.forecast), (SELECT count(*) FROM s_att.forecast);
+----
+2	3
+
+# alias collision rolls back scenario creation atomically
+statement error
+CREATE SCENARIO s_collide ATTACH AS s_att;
+----
+<REGEX>:.*s_att.*
+
+query I
+SELECT count(*) FROM (SHOW SCENARIOS) WHERE name = 's_collide';
+----
+0
+
+statement ok
+DETACH SCENARIO s_att;
+
+statement ok
+DETACH SCENARIO m_alias;
+
+statement ok
+DROP SCENARIO s_att;
+
+statement ok
+DROP SCENARIO s_mat_att;
+
+# --- ATTACH SCENARIO / DETACH SCENARIO [IF EXISTS] -----------------------------
+
+statement ok
+ATTACH SCENARIO s_plain AS sp;
+
+statement ok
+ATTACH SCENARIO s_comment AS sc READ ONLY;
+
+statement error
+INSERT INTO sc.forecast VALUES (99, 'X', 1);
+----
+<REGEX>:.*read-only.*
+
+statement ok
+DETACH SCENARIO sc;
+
+statement ok
+DETACH SCENARIO IF EXISTS no_such_alias;
+
+statement error
+DETACH SCENARIO no_such_alias;
+----
+<REGEX>:.*no_such_alias.*
+
+# --- USE SCENARIO <alias> & USE <alias> host catalog unwrapping ----------------
+
+statement ok
+USE SCENARIO sp;
+
+statement ok
+INSERT INTO forecast VALUES (10, 'LATAM', 500);
+
+query I
+SELECT count(*) FROM forecast;
+----
+4
+
+# all scenario statements and functions continue working while USE SCENARIO is active
+statement ok
+SHOW SCENARIOS;
+
+query I
+SELECT count(*) > 0 FROM (SHOW SCENARIOS);
+----
+true
+
+query I
+SELECT count(*) > 0 FROM scenario_list();
+----
+true
+
+statement ok
+DIFF SCENARIO s_plain;
+
+query I
+SELECT rows_added FROM (DIFF SCENARIO s_plain) WHERE table_name = 'forecast';
+----
+1
+
+query ITTTT
+SELECT id, change_type, column_name, old_value, new_value FROM scenario_diff('s_plain', 'forecast');
+----
+10	added	NULL	NULL	NULL
+
+statement ok
+PREVIEW MERGE SCENARIO s_plain;
+
+query TTTT
+SELECT * FROM scenario_merge_preview('s_plain');
+----
+forecast	10	insert	false
+
+statement ok
+CREATE SCENARIO s_during_use;
+
+statement ok
+ALTER SCENARIO s_during_use FREEZE;
+
+statement ok
+UNFREEZE SCENARIO s_during_use;
+
+statement ok
+DROP SCENARIO s_during_use;
+
+query I
+SELECT count(*) FROM forecast AT (SCENARIO => 's_plain');
+----
+4
+
+query TI
+SELECT scenario, n FROM (COMPARE SCENARIOS (main, s_plain) AS (SELECT count(*) AS n FROM forecast)) ORDER BY scenario;
+----
+main	3
+s_plain	4
+
+query I
+SELECT * FROM (IN SCENARIO s_plain SELECT count(*) FROM forecast);
+----
+4
+
+# standard USE <alias> unwraps the host catalog identically
+statement ok
+USE sp;
+
+query I
+SELECT count(*) > 0 FROM (SHOW SCENARIOS);
+----
+true
+
+statement ok
+USE memory;
+
+query I
+SELECT count(*) FROM forecast;
+----
+3
+
+# --- ALTER SCENARIO / FREEZE SCENARIO / UNFREEZE SCENARIO ----------------------
+
+statement ok
+ALTER SCENARIO s_plain FREEZE;
+
+statement error
+INSERT INTO sp.forecast VALUES (11, 'X', 1);
+----
+<REGEX>:.*frozen.*
+
+statement ok
+ALTER SCENARIO s_plain UNFREEZE;
+
+statement ok
+INSERT INTO sp.forecast VALUES (11, 'X', 1);
+
+statement ok
+FREEZE SCENARIO s_plain;
+
+statement error
+DELETE FROM sp.forecast WHERE id = 11;
+----
+<REGEX>:.*frozen.*
+
+statement ok
+UNFREEZE SCENARIO s_plain;
+
+statement ok
+DELETE FROM sp.forecast WHERE id = 11;
+
+statement ok
+CREATE TABLE events2 (k INTEGER, v VARCHAR);
+
+statement ok
+ALTER SCENARIO s_plain ADD KEYS (events2 (k));
+
+statement ok
+INSERT INTO sp.events2 VALUES (1, 'one');
+
+query IT
+SELECT k, change_type FROM (DIFF SCENARIO s_plain ON events2);
+----
+1	added
+
+# --- DROP SCENARIO [IF EXISTS] -------------------------------------------------
+
+query T
+DROP SCENARIO IF EXISTS does_not_exist;
+----
+false
+
+statement error
+DROP SCENARIO does_not_exist;
+----
+<REGEX>:.*does_not_exist.*not found.*
+
+# IF EXISTS still refuses while attached or while branches exist
+statement error
+DROP SCENARIO IF EXISTS s_plain;
+----
+<REGEX>:.*attached.*
+
+statement ok
+DETACH SCENARIO sp;
+
+statement error
+DROP SCENARIO IF EXISTS s_plain;
+----
+<REGEX>:.*branch.*
+
+statement ok
+DROP SCENARIO s_branch;
+
+query T
+DROP SCENARIO IF EXISTS s_plain;
+----
+true
+
+# --- composable SHOW SCENARIOS -------------------------------------------------
+
+statement ok
+FREEZE SCENARIO s_mat;
+
+query TT
+SELECT name, mode FROM (SHOW SCENARIOS) WHERE NOT frozen ORDER BY name;
+----
+s_comment	delta
+s_keys	delta
+s_over	delta
+
+query I
+WITH s AS (SHOW SCENARIOS) SELECT count(*) FROM s;
+----
+4
+
+# --- cleanup -------------------------------------------------------------------
+
+statement ok
+DROP SCENARIO s_comment;
+
+statement ok
+DROP SCENARIO s_keys;
+
+statement ok
+DROP SCENARIO s_mat;
+
+statement ok
+DROP SCENARIO s_over;
+
+statement ok
+DETACH ext;

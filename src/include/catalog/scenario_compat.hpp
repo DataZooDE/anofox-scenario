@@ -16,6 +16,7 @@
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb_compat/sql_ast.hpp"
 
 #include <array>
 
@@ -24,7 +25,19 @@ namespace dc = duckdb_compat;
 #include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/execution/index/art/art_key.hpp"
 #include "duckdb/execution/index/art/art_operator.hpp"
 #include "duckdb/execution/index/art/iterator.hpp"
@@ -819,6 +832,279 @@ std::array<string, 3> RefTarget(const T &obj) {
 template <class T>
 void SetRefQualifier(T &obj, const string &catalog, const string &schema) {
 	detail::SetRefQualifier(obj, catalog, schema, 0);
+}
+
+//===----------------------------------------------------------------------===//
+// Mutable & DML AST shims (DuckDB 1.5.6 vs 2.0.1)
+//===----------------------------------------------------------------------===//
+
+namespace detail {
+template <class T, class F>
+auto ForEachSetChildMutable(T &node, F &fn, int) -> decltype(node.children, void()) {
+	for (auto &child : node.children) {
+		if (child) {
+			fn(*child);
+		}
+	}
+}
+template <class T, class F>
+auto ForEachSetChildMutable(T &node, F &fn, long) -> decltype(node.left, node.right, void()) {
+	if (node.left) {
+		fn(*node.left);
+	}
+	if (node.right) {
+		fn(*node.right);
+	}
+}
+
+template <class T>
+auto CteQueryMutable(T &info, int) -> decltype(info.query_node.get()) {
+	return info.query_node.get();
+}
+template <class T>
+auto CteQueryMutable(T &info, long) -> decltype(info.query->node.get()) {
+	return info.query ? info.query->node.get() : nullptr;
+}
+
+template <class T>
+auto ColumnNamesMutable(T &expr, int) -> decltype((expr.ColumnNamesMutable())) {
+	return expr.ColumnNamesMutable();
+}
+template <class T>
+auto ColumnNamesMutable(T &expr, long) -> decltype((expr.column_names)) {
+	return expr.column_names;
+}
+
+template <class T>
+auto SubqueryMutable(T &expr, int) -> decltype((expr.SubqueryMutable())) {
+	return expr.SubqueryMutable();
+}
+template <class T>
+auto SubqueryMutable(T &expr, long) -> decltype((expr.subquery)) {
+	return expr.subquery;
+}
+
+template <class T>
+auto DmlNodeMutable(T &stmt, int) -> decltype((*stmt.node)) {
+	if (!stmt.node) {
+		throw InternalException("null DML query node");
+	}
+	return *stmt.node;
+}
+template <class T>
+T &DmlNodeMutable(T &stmt, long) {
+	return stmt;
+}
+
+template <class N>
+auto HasCteMap(const N &node, int) -> decltype(!node.cte_map.map.empty(), bool()) {
+	return !node.cte_map.map.empty();
+}
+template <class N>
+bool HasCteMap(const N &, long) {
+	return false;
+}
+
+template <class N, class ORDER = InsertColumnOrder>
+auto InsertIsByName(const N &node, int) -> decltype(node.column_order == ORDER::INSERT_BY_NAME, bool()) {
+	return node.column_order == ORDER::INSERT_BY_NAME;
+}
+template <class N>
+bool InsertIsByName(const N &, long) {
+	return false;
+}
+
+template <class BTR = BaseTableRef>
+auto SetBaseTableTarget(BTR &ref, const string &catalog, const string &schema, const string &table, int)
+    -> decltype(ref.SetQualifiedName(dc::Ident(catalog), dc::Ident(schema), dc::Ident(table)), void()) {
+	ref.SetQualifiedName(dc::Ident(catalog), dc::Ident(schema), dc::Ident(table));
+}
+template <class BTR = BaseTableRef>
+void SetBaseTableTarget(BTR &ref, const string &catalog, const string &schema, const string &table, long) {
+	ref.catalog_name = catalog;
+	ref.schema_name = schema;
+	ref.table_name = table;
+}
+} // namespace detail
+
+//! Iterate mutable children of a SetOperationNode
+template <class T, class F>
+void ForEachSetChildMutable(T &node, F &&fn) {
+	detail::ForEachSetChildMutable(node, fn, 0);
+}
+
+//! Mutable QueryNode pointer of a CommonTableExpressionInfo
+template <class T>
+auto CteQueryMutable(T &info) {
+	return detail::CteQueryMutable(info, 0);
+}
+
+//! Mutable column_names vector of a ColumnRefExpression
+template <class T>
+decltype(auto) ColumnNamesMutable(T &expr) {
+	return detail::ColumnNamesMutable(expr, 0);
+}
+
+//! Mutable SelectStatement unique_ptr of a SubqueryExpression
+template <class T>
+decltype(auto) SubqueryMutable(T &expr) {
+	return detail::SubqueryMutable(expr, 0);
+}
+
+//! Mutable DML QueryNode (2.0) or statement (1.5.6)
+template <class T>
+decltype(auto) DmlNodeMutable(T &stmt) {
+	return detail::DmlNodeMutable(stmt, 0);
+}
+
+//! True when a DML statement carries an attached WITH cte_map
+template <class T>
+bool HasDmlCteMap(const T &stmt) {
+	return detail::HasCteMap(dc::DmlNode(stmt), 0);
+}
+
+//! Target column names of an INSERT node/statement as strings
+template <class N>
+vector<string> InsertColumnsStr(const N &node) {
+	vector<string> result;
+	result.reserve(node.columns.size());
+	for (const auto &col : node.columns) {
+		result.push_back(dc::Str(col));
+	}
+	return result;
+}
+
+//! True when an INSERT uses INSERT BY NAME
+template <class N>
+bool InsertIsByName(const N &node) {
+	return detail::InsertIsByName(node, 0);
+}
+
+//! Target column names of an UpdateSetInfo as strings
+inline vector<string> UpdateColumnsStr(const UpdateSetInfo &info) {
+	vector<string> result;
+	result.reserve(info.columns.size());
+	for (const auto &col : info.columns) {
+		result.push_back(dc::Str(col));
+	}
+	return result;
+}
+
+//! Set catalog, schema, and table on a BaseTableRef across 1.5.6 and 2.0
+inline void SetBaseTableTarget(BaseTableRef &ref, const string &catalog, const string &schema, const string &table) {
+	detail::SetBaseTableTarget(ref, catalog, schema, table, 0);
+}
+
+//! Construct a BaseTableRef with catalog, schema, and table
+inline unique_ptr<BaseTableRef> MakeBaseTableRef(const string &catalog, const string &schema, const string &table) {
+	auto ref = make_uniq<BaseTableRef>();
+	SetBaseTableTarget(*ref, catalog, schema, table);
+	return ref;
+}
+
+//! Copy TableRef properties across differing concrete TableRef types
+inline void CopyTableRefProperties(const TableRef &src, TableRef &dst) {
+	dst.alias = src.alias;
+	dst.query_location = src.query_location;
+	dst.sample = src.sample ? src.sample->Copy() : nullptr;
+	dst.external_dependency = src.external_dependency;
+	dst.column_name_alias = src.column_name_alias;
+}
+
+namespace detail {
+template <class E>
+auto SearchEntrySchema(const E &entry, int) -> decltype(dc::Str(entry.GetSchema())) {
+	return dc::Str(entry.GetSchema());
+}
+template <class E>
+auto SearchEntrySchema(const E &entry, long) -> decltype(dc::Str(entry.schema)) {
+	return dc::Str(entry.schema);
+}
+template <class E>
+auto SearchEntryCatalog(const E &entry, int) -> decltype(dc::Str(entry.GetCatalog())) {
+	return dc::Str(entry.GetCatalog());
+}
+template <class E>
+auto SearchEntryCatalog(const E &entry, long) -> decltype(dc::Str(entry.catalog)) {
+	return dc::Str(entry.catalog);
+}
+template <class C>
+auto HasGeneratedExpression(const C &col, int) -> decltype(col.HasGeneratedExpression()) {
+	return col.HasGeneratedExpression();
+}
+template <class C>
+bool HasGeneratedExpression(const C &col, long) {
+	return col.Generated();
+}
+template <class S>
+auto StarRelationName(const S &star, int) -> decltype(dc::Str(star.RelationName())) {
+	return dc::Str(star.RelationName());
+}
+template <class S>
+auto StarRelationName(const S &star, long) -> decltype(dc::Str(star.relation_name)) {
+	return dc::Str(star.relation_name);
+}
+template <class S>
+auto SetStarRelationName(S &star, const string &rel, int) -> decltype(void(star.RelationNameMutable() = dc::Ident(rel))) {
+	star.RelationNameMutable() = dc::Ident(rel);
+}
+template <class S>
+auto SetStarRelationName(S &star, const string &rel, long) -> decltype(void(star.relation_name = rel)) {
+	star.relation_name = rel;
+}
+template <class I>
+auto SetDefaultColumnNameImpl(const I &info, int) -> decltype(dc::Str(info.column_path.front()), string()) {
+	return info.column_path.size() == 1 ? string(dc::Str(info.column_path.front())) : string();
+}
+template <class I>
+auto SetDefaultColumnNameImpl(const I &info, long) -> decltype(dc::Str(info.column_name), string()) {
+	return string(dc::Str(info.column_name));
+}
+} // namespace detail
+
+//! Column name targeted by a SetDefaultInfo (2.0 column_path, 1.5.6 column_name)
+inline string SetDefaultColumnName(const SetDefaultInfo &info) {
+	return detail::SetDefaultColumnNameImpl(info, 0);
+}
+
+//! Relation name of a StarExpression (2.0 RelationName(), 1.5.6 relation_name)
+inline string StarRelationName(const StarExpression &star) {
+	return detail::StarRelationName(star, 0);
+}
+
+//! Set relation name of a StarExpression (2.0 RelationNameMutable(), 1.5.6 relation_name)
+inline void SetStarRelationName(StarExpression &star, const string &rel) {
+	detail::SetStarRelationName(star, rel, 0);
+}
+
+//! True when a generated ColumnDefinition holds an expression (2.0 HasGeneratedExpression, 1.5.6 Generated)
+inline bool HasGeneratedExpression(const ColumnDefinition &col) {
+	return detail::HasGeneratedExpression(col, 0);
+}
+
+//! Default schema of the connection's search path (e.g. after USE db.schema), or DEFAULT_SCHEMA
+inline string ResolveActiveSchema(ClientContext &context) {
+	auto &search_path = ClientData::Get(context).catalog_search_path;
+	if (!search_path) {
+		return DEFAULT_SCHEMA;
+	}
+	auto schema = detail::SearchEntrySchema(search_path->GetDefault(), 0);
+	if (schema.empty() || schema == INVALID_SCHEMA) {
+		return DEFAULT_SCHEMA;
+	}
+	return schema;
+}
+
+//! Default catalog of the connection's search path (e.g. after USE ro), or "" if unset
+inline string ResolveActiveCatalog(ClientContext &context) {
+	auto &search_path = ClientData::Get(context).catalog_search_path;
+	if (search_path) {
+		auto catalog = detail::SearchEntryCatalog(search_path->GetDefault(), 0);
+		if (!catalog.empty() && catalog != INVALID_CATALOG) {
+			return catalog;
+		}
+	}
+	return {};
 }
 
 } // namespace scenario_compat

@@ -219,7 +219,7 @@ public:
 		verify_chunk.Reference(full_chunk);
 		verify_chunk.Slice(sel, count);
 		try {
-			base_probe.ProbePrimaryKey(verify_chunk);
+			base_probe.ProbePrimaryKey(client, verify_chunk);
 		} catch (std::exception &ex) {
 			if (!scenario_compat::IsException(ex, ExceptionType::CONSTRAINT)) {
 				throw;
@@ -242,7 +242,7 @@ public:
 		if (row_ids.empty()) {
 			return result;
 		}
-		auto column_count = entry.GetColumns().LogicalColumnCount();
+		auto column_count = entry.GetColumns().PhysicalColumnCount();
 		auto &base_duck = entry.base_entry.Cast<DuckTableEntry>();
 		auto &storage = base_duck.GetStorage();
 		auto &transaction = DuckTransaction::Get(client, base_duck.catalog);
@@ -250,7 +250,7 @@ public:
 		vector<LogicalType> fetch_types;
 		for (idx_t col = 0; col < column_count; col++) {
 			fetch_columns.emplace_back(col);
-			fetch_types.push_back(entry.GetColumn(LogicalIndex(col)).Type());
+			fetch_types.push_back(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type());
 		}
 		idx_t offset = 0;
 		while (offset < row_ids.size()) {
@@ -285,14 +285,14 @@ public:
 		if (row_ids.empty()) {
 			return result;
 		}
-		auto column_count = entry.GetColumns().LogicalColumnCount();
+		auto column_count = entry.GetColumns().PhysicalColumnCount();
 		auto &storage = delta_table->GetStorage();
 		auto &transaction = DuckTransaction::Get(client, delta_table->catalog);
 		vector<StorageIndex> fetch_columns;
 		vector<LogicalType> fetch_types;
 		for (idx_t col = 0; col < column_count; col++) {
 			fetch_columns.emplace_back(ScenarioDelta::PAYLOAD_START + col);
-			fetch_types.push_back(entry.GetColumn(LogicalIndex(col)).Type());
+			fetch_types.push_back(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type());
 		}
 		idx_t offset = 0;
 		while (offset < row_ids.size()) {
@@ -526,14 +526,14 @@ SinkResultType PhysicalScenarioUpdate::Sink(ExecutionContext &context, DataChunk
 		// keyless bag: an update is D(old row) + I(new row), multiplicity 1
 		// each - the reader aggregates. The identity virtuals carry the old
 		// row; full_chunk carries the post-image.
-		auto identity_count = entry.GetColumns().LogicalColumnCount();
+		auto identity_count = entry.GetColumns().PhysicalColumnCount();
 		auto rowno_pos = row_id_start + 1 + identity_count;
 		auto &touched = gstate.Touched(shared_touched.get());
 		vector<char> bag_ops;
 		vector<vector<Value>> bag_rows;
 		for (idx_t i = 0; i < chunk.size(); i++) {
 			if (track_touches) {
-				touched.TouchRowno(chunk.GetValue(rowno_pos, i), false, "UPDATE");
+				touched.TouchRowno(chunk.GetValue(rowno_pos, i), false, operation);
 			}
 			vector<Value> old_row;
 			for (idx_t col = 0; col < identity_count; col++) {
@@ -577,7 +577,7 @@ SinkResultType PhysicalScenarioUpdate::Sink(ExecutionContext &context, DataChunk
 	auto &touched = gstate.Touched(shared_touched.get());
 	// Apply the matrix. PK-moving updates decompose into DELETE(old key) +
 	// INSERT/tombstone-replace(new key).
-	auto column_count = entry.GetColumns().LogicalColumnCount();
+	auto column_count = entry.GetColumns().PhysicalColumnCount();
 	vector<char> append_ops;
 	vector<vector<Value>> append_rows;
 	vector<row_t> rows_to_remove;
@@ -596,7 +596,7 @@ SinkResultType PhysicalScenarioUpdate::Sink(ExecutionContext &context, DataChunk
 	auto null_payload_row = [&](DataChunk &keys_chunk, const vector<idx_t> &positions, idx_t row) {
 		vector<Value> row_values;
 		for (idx_t col = 0; col < column_count; col++) {
-			row_values.push_back(Value(entry.GetColumn(LogicalIndex(col)).Type()));
+			row_values.push_back(Value(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type()));
 		}
 		for (idx_t k = 0; k < gstate.pk_columns.size(); k++) {
 			row_values[gstate.pk_columns[k]] = keys_chunk.GetValue(positions[k], row);
@@ -614,7 +614,7 @@ SinkResultType PhysicalScenarioUpdate::Sink(ExecutionContext &context, DataChunk
 		auto old_key = ScenarioDelta::MakeKey(chunk, i, old_key_positions);
 		auto new_key = ScenarioDelta::MakeKey(full_chunk, i, new_key_positions);
 		if (track_touches) {
-			touched.TouchKey(old_key, false, "UPDATE");
+			touched.TouchKey(old_key, false, operation);
 		}
 
 		vector<Value> row_values;
@@ -658,7 +658,7 @@ SinkResultType PhysicalScenarioUpdate::Sink(ExecutionContext &context, DataChunk
 
 		// --- PK move ------------------------------------------------------
 		if (track_touches) {
-			touched.TouchKey(new_key, false, "UPDATE");
+			touched.TouchKey(new_key, false, operation);
 		}
 		if (check_secondary) {
 			if (origin == 0) {
@@ -876,7 +876,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 	chunk.Flatten();
 
 	auto origin_pos = row_id_positions[0];
-	auto column_count = entry.GetColumns().LogicalColumnCount();
+	auto column_count = entry.GetColumns().PhysicalColumnCount();
 	auto &touched = gstate.Touched(shared_touched.get());
 
 	if (gstate.pk_columns.empty()) {
@@ -886,7 +886,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 		vector<vector<Value>> bag_rows;
 		auto rowno_pos = row_id_positions[1 + column_count];
 		for (idx_t i = 0; i < chunk.size(); i++) {
-			if (track_touches && !touched.TouchRowno(chunk.GetValue(rowno_pos, i), true, "DELETE")) {
+			if (track_touches && !touched.TouchRowno(chunk.GetValue(rowno_pos, i), true, operation)) {
 				continue; // this copy is already deleted by the statement
 			}
 			vector<Value> row_values;
@@ -925,7 +925,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 	// matched it again) is skipped - no second tombstone, count or RETURNING row
 	vector<idx_t> doomed;
 	for (idx_t i = 0; i < chunk.size(); i++) {
-		if (track_touches && !touched.TouchKey(ScenarioDelta::MakeKey(chunk, i, key_positions), true, "DELETE")) {
+		if (track_touches && !touched.TouchKey(ScenarioDelta::MakeKey(chunk, i, key_positions), true, operation)) {
 			continue;
 		}
 		doomed.push_back(i);
@@ -967,7 +967,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 			vector<LogicalType> fetch_types;
 			for (idx_t col = 0; col < column_count; col++) {
 				fetch_columns.emplace_back(first_storage_col + col);
-				fetch_types.push_back(entry.GetColumn(LogicalIndex(col)).Type());
+				fetch_types.push_back(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type());
 			}
 			DataChunk fetched;
 			fetched.Initialize(Allocator::Get(client), fetch_types);
@@ -1005,7 +1005,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 			// base row: tombstone (keys set, other payload NULL)
 			vector<Value> row_values;
 			for (idx_t col = 0; col < column_count; col++) {
-				row_values.push_back(Value(entry.GetColumn(LogicalIndex(col)).Type()));
+				row_values.push_back(Value(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type()));
 			}
 			for (idx_t k = 0; k < gstate.pk_columns.size(); k++) {
 				row_values[gstate.pk_columns[k]] = chunk.GetValue(key_positions[k], i);
@@ -1027,7 +1027,7 @@ SinkResultType PhysicalScenarioDelete::Sink(ExecutionContext &context, DataChunk
 			if (existing->second.op == 'U') {
 				vector<Value> row_values;
 				for (idx_t col = 0; col < column_count; col++) {
-					row_values.push_back(Value(entry.GetColumn(LogicalIndex(col)).Type()));
+					row_values.push_back(Value(entry.GetColumns().GetColumn(PhysicalIndex(col)).Type()));
 				}
 				for (idx_t k = 0; k < gstate.pk_columns.size(); k++) {
 					row_values[gstate.pk_columns[k]] = chunk.GetValue(key_positions[k], i);

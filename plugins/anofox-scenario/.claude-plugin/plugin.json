@@ -1,7 +1,7 @@
 {
   "name": "anofox-scenario",
-  "description": "Git-like branching skills for the anofox_scenario DuckDB extension — what-if planning with scenario variants, dry-running changes and merging them back, frozen snapshots and audit trails, plus a semantics and error reference.",
-  "version": "2026.11.24",
+  "description": "Git-like branching & 4-tier scenario SQL skills for the anofox_scenario DuckDB extension — what-if planning (COMPARE SCENARIOS, AT (SCENARIO => ...), ephemeral WHAT IF), safe dry runs & conflict-aware merges (DIFF/PREVIEW MERGE/MERGE SCENARIO), frozen snapshots & branching SQL macros, plus a full reference.",
+  "version": "2026.12.21",
   "author": {
     "name": "DataZoo GmbH",
     "url": "https://github.com/DataZooDE"

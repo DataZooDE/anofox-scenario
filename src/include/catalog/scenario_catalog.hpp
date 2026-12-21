@@ -293,6 +293,9 @@ public:
 
 	//! The host catalog (throws if it has been detached)
 	Catalog &GetHostCatalog(ClientContext &context);
+	//! Resolve the underlying host catalog from the session's default database,
+	//! unwrapping ScenarioCatalog::host_catalog_name when USE <scenario> is active
+	static Catalog &ResolveHostCatalog(ClientContext &context);
 	//! The catalog providing the base tables (host unless base := was used)
 	Catalog &GetBaseCatalog(ClientContext &context);
 	//! The scenario transaction for this catalog in the current context
