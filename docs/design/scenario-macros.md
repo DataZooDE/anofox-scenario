@@ -76,7 +76,8 @@ DML on DuckDB 2.0, so macro DDL and host or scenario DML can share one transacti
 2. otherwise the base's macro of the same name in the same schema (overlay and materialized
    modes differ, see below);
 3. otherwise not found, so DuckDB continues with its search path (built-in functions live in the
-   `system` catalog and are never shadowed by the scenario).
+   `system` catalog and are not mirrored; a scenario only shadows one if it explicitly defines
+   a macro of that name).
 
 Only macros fall through. Built-ins and extension functions are not mirrored.
 

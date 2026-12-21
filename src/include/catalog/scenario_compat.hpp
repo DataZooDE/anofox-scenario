@@ -28,6 +28,7 @@ namespace dc = duckdb_compat;
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
@@ -1019,7 +1020,67 @@ template <class E>
 auto SearchEntrySchema(const E &entry, long) -> decltype(dc::Str(entry.schema)) {
 	return dc::Str(entry.schema);
 }
+template <class E>
+auto SearchEntryCatalog(const E &entry, int) -> decltype(dc::Str(entry.GetCatalog())) {
+	return dc::Str(entry.GetCatalog());
+}
+template <class E>
+auto SearchEntryCatalog(const E &entry, long) -> decltype(dc::Str(entry.catalog)) {
+	return dc::Str(entry.catalog);
+}
+template <class C>
+auto HasGeneratedExpression(const C &col, int) -> decltype(col.HasGeneratedExpression()) {
+	return col.HasGeneratedExpression();
+}
+template <class C>
+bool HasGeneratedExpression(const C &col, long) {
+	return col.Generated();
+}
+template <class S>
+auto StarRelationName(const S &star, int) -> decltype(dc::Str(star.RelationName())) {
+	return dc::Str(star.RelationName());
+}
+template <class S>
+auto StarRelationName(const S &star, long) -> decltype(dc::Str(star.relation_name)) {
+	return dc::Str(star.relation_name);
+}
+template <class S>
+auto SetStarRelationName(S &star, const string &rel, int) -> decltype(void(star.RelationNameMutable() = dc::Ident(rel))) {
+	star.RelationNameMutable() = dc::Ident(rel);
+}
+template <class S>
+auto SetStarRelationName(S &star, const string &rel, long) -> decltype(void(star.relation_name = rel)) {
+	star.relation_name = rel;
+}
+template <class I>
+auto SetDefaultColumnNameImpl(const I &info, int) -> decltype(dc::Str(info.column_path.front()), string()) {
+	return info.column_path.size() == 1 ? string(dc::Str(info.column_path.front())) : string();
+}
+template <class I>
+auto SetDefaultColumnNameImpl(const I &info, long) -> decltype(dc::Str(info.column_name), string()) {
+	return string(dc::Str(info.column_name));
+}
 } // namespace detail
+
+//! Column name targeted by a SetDefaultInfo (2.0 column_path, 1.5.6 column_name)
+inline string SetDefaultColumnName(const SetDefaultInfo &info) {
+	return detail::SetDefaultColumnNameImpl(info, 0);
+}
+
+//! Relation name of a StarExpression (2.0 RelationName(), 1.5.6 relation_name)
+inline string StarRelationName(const StarExpression &star) {
+	return detail::StarRelationName(star, 0);
+}
+
+//! Set relation name of a StarExpression (2.0 RelationNameMutable(), 1.5.6 relation_name)
+inline void SetStarRelationName(StarExpression &star, const string &rel) {
+	detail::SetStarRelationName(star, rel, 0);
+}
+
+//! True when a generated ColumnDefinition holds an expression (2.0 HasGeneratedExpression, 1.5.6 Generated)
+inline bool HasGeneratedExpression(const ColumnDefinition &col) {
+	return detail::HasGeneratedExpression(col, 0);
+}
 
 //! Default schema of the connection's search path (e.g. after USE db.schema), or DEFAULT_SCHEMA
 inline string ResolveActiveSchema(ClientContext &context) {
@@ -1032,6 +1093,18 @@ inline string ResolveActiveSchema(ClientContext &context) {
 		return DEFAULT_SCHEMA;
 	}
 	return schema;
+}
+
+//! Default catalog of the connection's search path (e.g. after USE ro), or "" if unset
+inline string ResolveActiveCatalog(ClientContext &context) {
+	auto &search_path = ClientData::Get(context).catalog_search_path;
+	if (search_path) {
+		auto catalog = detail::SearchEntryCatalog(search_path->GetDefault(), 0);
+		if (!catalog.empty() && catalog != INVALID_CATALOG) {
+			return catalog;
+		}
+	}
+	return {};
 }
 
 } // namespace scenario_compat

@@ -111,10 +111,10 @@ DuckDB aliases (`p: wi_plan AT (SCENARIO => 'wi_base')`, `wi_plan b AT (...)`, `
 and `TABLESAMPLE`. If the scenario is already attached, it automatically routes through the
 parallel attached `ScenarioScan`.
 
-> **Macro caveat:** `COMPARE SCENARIOS`, `IN SCENARIO`, and unattached `scenario_table` over
-> views rewrite **table and view references only** — they do **not** dispatch scenario-branched
-> macros. When a query calls a branched macro, attach the scenario and write `alias.macro(...)`
-> (or `USE SCENARIO alias`).
+> **Macro dispatch:** When a scenario is attached, `COMPARE SCENARIOS`, `IN SCENARIO`, and
+> `scenario_table` over views dispatch scenario-overridden macros through the attached catalog.
+> When detached, invoking an overridden macro raises an error asking you to `ATTACH SCENARIO`
+> first.
 
 ---
 
@@ -124,9 +124,13 @@ When you just want to test a hypothesis *right now* — without creating, naming
 dropping a scenario — use `WHAT IF`. It compiles into pure chained CTEs and writes **nothing**
 to `__anofox_scenario`, so it works on `READ_ONLY` databases, views, DuckLake, and Parquet/CSV/JSON/XLSX files.
 
+> **CLI safety warning:** DuckDB's interactive/piped CLI splits statements on any line ending
+> in `;`, even inside `WHAT IF (...)`. A line-ending `;` inside a multi-line `WHAT IF` closes
+> the statement early and **executes the following `DELETE` / `UPDATE` / `INSERT` against the
+> live database**. Always put chained DML on one line or omit the trailing `;` before `)`.
+
 ```sql
 -- Chain multiple hypothetical DML statements (NULL-safe predicates).
--- CLI tip: when piping via stdin, keep ';' mid-line so the CLI does not split early.
 WHAT IF (
     UPDATE wi_plan SET order_qty = order_qty + 50 WHERE sku = 'BBQ-01'; DELETE FROM wi_plan WHERE sku = 'SNK-01'; INSERT INTO wi_plan VALUES ('ICE-01', 150, 190)
 )
@@ -152,11 +156,11 @@ SELECT sku, order_qty FROM wi_plan ORDER BY sku;
 > **Not a constraint validator:** Because `WHAT IF` lowers directly to CTEs (`CASE WHEN coalesce(p, false) ...`, `WHERE NOT coalesce(p, false)`, `UNION ALL`), it does **not** enforce `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, or `FOREIGN KEY` constraints. Always use a persistent `CREATE SCENARIO` when validating constraints or planning a merge.
 
 - **Supported DML:** `INSERT`, `UPDATE`, and `DELETE` (including subqueries referencing earlier
-  chained mutations, `DEFAULT` expressions, and recomputing generated columns — targeting a
-  generated column directly is refused).
+  chained mutations, `DEFAULT` expressions, expanding views that read modified tables, and
+  recomputing generated columns — targeting a generated column directly is refused).
 - **Refused (use `CREATE SCENARIO` instead):** `UPDATE ... FROM`, `DELETE ... USING`,
   `MERGE INTO`, `ON CONFLICT`, `RETURNING`, `TRUNCATE`, tuple assignments (`SET (a, b) = ...`),
-  `AT` clauses on DML target tables, DML CTEs, and DDL.
+  `AT` clauses on DML target tables, macros whose body reads a modified table, DML CTEs, and DDL.
 - **Supported sources:** base tables, views, DuckLake tables, and relative/file paths ending in
   `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, or `.xlsx` (or containing `/` or `\`).
 

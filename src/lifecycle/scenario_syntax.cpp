@@ -15,14 +15,18 @@
 #include "catalog/scenario_catalog.hpp"
 #include "catalog/scenario_compat.hpp"
 #include "catalog/scenario_delta.hpp"
+#include "catalog/scenario_macros.hpp"
 #include "catalog/scenario_registry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -30,7 +34,9 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/default_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -166,69 +172,228 @@ bool IsInCteScope(const vector<case_insensitive_set_t> &cte_stack, const string 
 
 using BaseTableRewriteFn = std::function<void(unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack)>;
 
-void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack, const BaseTableRewriteFn &on_base_table);
-void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &cte_stack,
-                     const BaseTableRewriteFn &on_base_table);
+struct RewrittenTableAlias {
+	string orig_cat;
+	string orig_sch;
+	string orig_tbl;
+	string eff_alias;
+};
 
-void RewriteExpression(unique_ptr<ParsedExpression> &expr, vector<case_insensitive_set_t> &cte_stack,
-                       const BaseTableRewriteFn &on_base_table) {
+void NormalizeRewrittenColumnRefs(ParsedExpression &expr, const vector<RewrittenTableAlias> &rewritten) {
+	if (rewritten.empty()) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &col_ref = expr.Cast<ColumnRefExpression>();
+		auto &cols = scenario_compat::ColumnNamesMutable(col_ref);
+		if (cols.size() == 3) {
+			auto q0 = dc::Str(cols[0]);
+			auto q1 = dc::Str(cols[1]);
+			for (auto &rt : rewritten) {
+				if (StringUtil::CIEquals(q0, rt.orig_sch) && StringUtil::CIEquals(q1, rt.orig_tbl)) {
+					auto leaf = std::move(cols[2]);
+					cols.clear();
+					cols.push_back(dc::Ident(rt.eff_alias));
+					cols.push_back(std::move(leaf));
+					break;
+				}
+			}
+		} else if (cols.size() == 4) {
+			auto q0 = dc::Str(cols[0]);
+			auto q1 = dc::Str(cols[1]);
+			auto q2 = dc::Str(cols[2]);
+			for (auto &rt : rewritten) {
+				if ((rt.orig_cat.empty() || StringUtil::CIEquals(q0, rt.orig_cat)) &&
+				    StringUtil::CIEquals(q1, rt.orig_sch) && StringUtil::CIEquals(q2, rt.orig_tbl)) {
+					auto leaf = std::move(cols[3]);
+					cols.clear();
+					cols.push_back(dc::Ident(rt.eff_alias));
+					cols.push_back(std::move(leaf));
+					break;
+				}
+			}
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+		auto &star = expr.Cast<StarExpression>();
+		auto rel = scenario_compat::StarRelationName(star);
+		if (!rel.empty()) {
+			for (auto &rt : rewritten) {
+				if (StringUtil::CIEquals(rel, rt.orig_sch + "." + rt.orig_tbl) ||
+				    (!rt.orig_cat.empty() &&
+				     StringUtil::CIEquals(rel, rt.orig_cat + "." + rt.orig_sch + "." + rt.orig_tbl))) {
+					scenario_compat::SetStarRelationName(star, rt.eff_alias);
+					break;
+				}
+			}
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		// Correlated subqueries inherit outer scope rewritten aliases
+		auto &subq_expr = expr.Cast<SubqueryExpression>();
+		auto &subq = scenario_compat::SubqueryMutable(subq_expr);
+		if (subq && subq->node) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(
+			    *subq->node,
+			    [&](unique_ptr<ParsedExpression> &child) {
+				    if (child) {
+					    NormalizeRewrittenColumnRefs(*child, rewritten);
+				    }
+			    },
+			    [](TableRef &) {});
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		NormalizeRewrittenColumnRefs(child, rewritten);
+	});
+}
+
+void RewriteQueryNodeAliases(SelectNode &sel, const vector<RewrittenTableAlias> &rewritten) {
+	if (rewritten.empty()) {
+		return;
+	}
+	if (sel.from_table && sel.from_table->type == TableReferenceType::JOIN) {
+		std::function<void(TableRef &)> walk_join = [&](TableRef &tref) {
+			if (tref.type == TableReferenceType::JOIN) {
+				auto &j = tref.Cast<JoinRef>();
+				if (j.left) {
+					walk_join(*j.left);
+				}
+				if (j.right) {
+					walk_join(*j.right);
+				}
+				if (j.condition) {
+					NormalizeRewrittenColumnRefs(*j.condition, rewritten);
+				}
+			}
+		};
+		walk_join(*sel.from_table);
+	}
+	for (auto &expr : sel.select_list) {
+		if (expr) {
+			NormalizeRewrittenColumnRefs(*expr, rewritten);
+		}
+	}
+	for (auto &expr : sel.groups.group_expressions) {
+		if (expr) {
+			NormalizeRewrittenColumnRefs(*expr, rewritten);
+		}
+	}
+	if (sel.where_clause) {
+		NormalizeRewrittenColumnRefs(*sel.where_clause, rewritten);
+	}
+	if (sel.having) {
+		NormalizeRewrittenColumnRefs(*sel.having, rewritten);
+	}
+	if (sel.qualify) {
+		NormalizeRewrittenColumnRefs(*sel.qualify, rewritten);
+	}
+	if (!sel.modifiers.empty()) {
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(sel, [&](unique_ptr<ParsedExpression> &expr) {
+			if (expr) {
+				NormalizeRewrittenColumnRefs(*expr, rewritten);
+			}
+		});
+	}
+}
+
+void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack,
+                      const BaseTableRewriteFn &on_base_table,
+                      const std::function<void(unique_ptr<ParsedExpression> &, bool)> &on_function = nullptr);
+
+void RewriteQueryTableRefs(QueryNode &node, const BaseTableRewriteFn &on_base_table,
+                           const std::function<void(unique_ptr<ParsedExpression> &, bool)> &on_function = nullptr) {
+	vector<case_insensitive_set_t> cte_stack;
+	RewriteQueryNode(node, cte_stack, on_base_table, on_function);
+}
+
+void RewriteExpressionWithFn(unique_ptr<ParsedExpression> &expr, vector<case_insensitive_set_t> &cte_stack,
+                             const BaseTableRewriteFn &on_base_table,
+                             const std::function<void(unique_ptr<ParsedExpression> &, bool)> &on_function,
+                             bool is_table_fn = false) {
 	if (!expr) {
 		return;
+	}
+	if (on_function && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		on_function(expr, is_table_fn);
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subq_expr = expr->Cast<SubqueryExpression>();
 		auto &subq = scenario_compat::SubqueryMutable(subq_expr);
 		if (subq && subq->node) {
-			RewriteQueryNode(*subq->node, cte_stack, on_base_table);
+			RewriteQueryNode(*subq->node, cte_stack, on_base_table, on_function);
 		}
 	}
 	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
-		RewriteExpression(child, cte_stack, on_base_table);
+		RewriteExpressionWithFn(child, cte_stack, on_base_table, on_function, false);
 	});
 }
 
-void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &cte_stack,
-                     const BaseTableRewriteFn &on_base_table) {
+void RewriteTableRefWithFn(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &cte_stack,
+                           const BaseTableRewriteFn &on_base_table,
+                           const std::function<void(unique_ptr<ParsedExpression> &, bool)> &on_function,
+                           vector<RewrittenTableAlias> *rewritten_aliases = nullptr) {
 	if (!ref) {
 		return;
 	}
 	switch (ref->type) {
-	case TableReferenceType::BASE_TABLE:
+	case TableReferenceType::BASE_TABLE: {
+		auto &base_ref = ref->Cast<BaseTableRef>();
+		auto before = scenario_compat::RefTarget(base_ref);
+		auto before_alias = dc::Str(base_ref.alias);
 		on_base_table(ref, cte_stack);
+		if (rewritten_aliases && (!before[0].empty() || !before[1].empty())) {
+			if (ref->type == TableReferenceType::TABLE_FUNCTION || ref->type == TableReferenceType::SUBQUERY) {
+				auto eff_alias = ref->alias.empty() ? (before_alias.empty() ? before[2] : before_alias)
+				                                    : dc::Str(ref->alias);
+				rewritten_aliases->push_back({before[0], before[1], before[2], eff_alias});
+			} else if (ref->type == TableReferenceType::BASE_TABLE) {
+				auto after = scenario_compat::RefTarget(ref->Cast<BaseTableRef>());
+				if (after[0] != before[0] || after[1] != before[1] || after[2] != before[2]) {
+					auto eff_alias = ref->alias.empty() ? (before_alias.empty() ? before[2] : before_alias)
+					                                    : dc::Str(ref->alias);
+					rewritten_aliases->push_back({before[0], before[1], before[2], eff_alias});
+				}
+			}
+		}
 		break;
+	}
 	case TableReferenceType::JOIN: {
 		auto &join = ref->Cast<JoinRef>();
-		RewriteTableRef(join.left, cte_stack, on_base_table);
-		RewriteTableRef(join.right, cte_stack, on_base_table);
+		RewriteTableRefWithFn(join.left, cte_stack, on_base_table, on_function, rewritten_aliases);
+		RewriteTableRefWithFn(join.right, cte_stack, on_base_table, on_function, rewritten_aliases);
 		if (join.condition) {
-			RewriteExpression(join.condition, cte_stack, on_base_table);
+			RewriteExpressionWithFn(join.condition, cte_stack, on_base_table, on_function);
 		}
 		break;
 	}
 	case TableReferenceType::SUBQUERY: {
 		auto &subq = ref->Cast<SubqueryRef>();
 		if (subq.subquery && subq.subquery->node) {
-			RewriteQueryNode(*subq.subquery->node, cte_stack, on_base_table);
+			RewriteQueryNode(*subq.subquery->node, cte_stack, on_base_table, on_function);
 		}
 		break;
 	}
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref->Cast<PivotRef>();
-		RewriteTableRef(pivot.source, cte_stack, on_base_table);
+		RewriteTableRefWithFn(pivot.source, cte_stack, on_base_table, on_function, rewritten_aliases);
 		for (auto &aggr : pivot.aggregates) {
-			RewriteExpression(aggr, cte_stack, on_base_table);
+			RewriteExpressionWithFn(aggr, cte_stack, on_base_table, on_function);
 		}
 		for (auto &pcol : pivot.pivots) {
 			for (auto &pexpr : pcol.pivot_expressions) {
-				RewriteExpression(pexpr, cte_stack, on_base_table);
+				RewriteExpressionWithFn(pexpr, cte_stack, on_base_table, on_function);
 			}
 			for (auto &entry : pcol.entries) {
 				if (entry.expr) {
-					RewriteExpression(entry.expr, cte_stack, on_base_table);
+					RewriteExpressionWithFn(entry.expr, cte_stack, on_base_table, on_function);
 				}
 			}
 			if (pcol.subquery) {
-				RewriteQueryNode(*pcol.subquery, cte_stack, on_base_table);
+				RewriteQueryNode(*pcol.subquery, cte_stack, on_base_table, on_function);
 			}
 		}
 		break;
@@ -236,10 +401,10 @@ void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &
 	case TableReferenceType::TABLE_FUNCTION: {
 		auto &tf = ref->Cast<TableFunctionRef>();
 		if (tf.function) {
-			RewriteExpression(tf.function, cte_stack, on_base_table);
+			RewriteExpressionWithFn(tf.function, cte_stack, on_base_table, on_function, true);
 		}
 		if (tf.subquery && tf.subquery->node) {
-			RewriteQueryNode(*tf.subquery->node, cte_stack, on_base_table);
+			RewriteQueryNode(*tf.subquery->node, cte_stack, on_base_table, on_function);
 		}
 		break;
 	}
@@ -247,7 +412,7 @@ void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &
 		auto &el = ref->Cast<ExpressionListRef>();
 		for (auto &row : el.values) {
 			for (auto &cell : row) {
-				RewriteExpression(cell, cte_stack, on_base_table);
+				RewriteExpressionWithFn(cell, cte_stack, on_base_table, on_function);
 			}
 		}
 		break;
@@ -255,7 +420,7 @@ void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &
 	case TableReferenceType::SHOW_REF: {
 		auto &sr = ref->Cast<ShowRef>();
 		if (sr.query) {
-			RewriteQueryNode(*sr.query, cte_stack, on_base_table);
+			RewriteQueryNode(*sr.query, cte_stack, on_base_table, on_function);
 		}
 		break;
 	}
@@ -265,7 +430,8 @@ void RewriteTableRef(unique_ptr<TableRef> &ref, vector<case_insensitive_set_t> &
 }
 
 void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack,
-                      const BaseTableRewriteFn &on_base_table) {
+                      const BaseTableRewriteFn &on_base_table,
+                      const std::function<void(unique_ptr<ParsedExpression> &, bool)> &on_function) {
 	cte_stack.emplace_back();
 	for (auto &kv : node.cte_map.map) {
 		auto cte_name = dc::Str(kv.first);
@@ -275,7 +441,7 @@ void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack
 			if (is_recursive) {
 				cte_stack.back().insert(cte_name);
 			}
-			RewriteQueryNode(*cte_query, cte_stack, on_base_table);
+			RewriteQueryNode(*cte_query, cte_stack, on_base_table, on_function);
 			if (!is_recursive) {
 				cte_stack.back().insert(cte_name);
 			}
@@ -287,30 +453,32 @@ void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE: {
 		auto &sel = node.Cast<SelectNode>();
+		vector<RewrittenTableAlias> rewritten_aliases;
 		if (sel.from_table) {
-			RewriteTableRef(sel.from_table, cte_stack, on_base_table);
+			RewriteTableRefWithFn(sel.from_table, cte_stack, on_base_table, on_function, &rewritten_aliases);
 		}
 		for (auto &expr : sel.select_list) {
-			RewriteExpression(expr, cte_stack, on_base_table);
+			RewriteExpressionWithFn(expr, cte_stack, on_base_table, on_function);
 		}
 		for (auto &expr : sel.groups.group_expressions) {
-			RewriteExpression(expr, cte_stack, on_base_table);
+			RewriteExpressionWithFn(expr, cte_stack, on_base_table, on_function);
 		}
 		if (sel.where_clause) {
-			RewriteExpression(sel.where_clause, cte_stack, on_base_table);
+			RewriteExpressionWithFn(sel.where_clause, cte_stack, on_base_table, on_function);
 		}
 		if (sel.having) {
-			RewriteExpression(sel.having, cte_stack, on_base_table);
+			RewriteExpressionWithFn(sel.having, cte_stack, on_base_table, on_function);
 		}
 		if (sel.qualify) {
-			RewriteExpression(sel.qualify, cte_stack, on_base_table);
+			RewriteExpressionWithFn(sel.qualify, cte_stack, on_base_table, on_function);
 		}
+		RewriteQueryNodeAliases(sel, rewritten_aliases);
 		break;
 	}
 	case QueryNodeType::SET_OPERATION_NODE: {
 		auto &setop = node.Cast<SetOperationNode>();
 		scenario_compat::ForEachSetChildMutable(setop, [&](QueryNode &child) {
-			RewriteQueryNode(child, cte_stack, on_base_table);
+			RewriteQueryNode(child, cte_stack, on_base_table, on_function);
 		});
 		break;
 	}
@@ -321,10 +489,10 @@ void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack
 			cte_stack.back().insert(cname);
 		}
 		if (rcte.left) {
-			RewriteQueryNode(*rcte.left, cte_stack, on_base_table);
+			RewriteQueryNode(*rcte.left, cte_stack, on_base_table, on_function);
 		}
 		if (rcte.right) {
-			RewriteQueryNode(*rcte.right, cte_stack, on_base_table);
+			RewriteQueryNode(*rcte.right, cte_stack, on_base_table, on_function);
 		}
 		break;
 	}
@@ -334,15 +502,10 @@ void RewriteQueryNode(QueryNode &node, vector<case_insensitive_set_t> &cte_stack
 
 	if (!node.modifiers.empty()) {
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expr) {
-			RewriteExpression(expr, cte_stack, on_base_table);
+			RewriteExpressionWithFn(expr, cte_stack, on_base_table, on_function);
 		});
 	}
 	cte_stack.pop_back();
-}
-
-void RewriteQueryTableRefs(QueryNode &node, const BaseTableRewriteFn &on_base_table) {
-	vector<case_insensitive_set_t> cte_stack;
-	RewriteQueryNode(node, cte_stack, on_base_table);
 }
 
 optional_ptr<AttachedDatabase> FindAttachedScenarioCatalog(ClientContext &context, const string &scenario_name,
@@ -385,60 +548,95 @@ bool BaseEntryExists(ClientContext &context, Catalog &catalog, const string &sch
 	       (entry->type == CatalogType::TABLE_ENTRY || entry->type == CatalogType::VIEW_ENTRY);
 }
 
-//! Rewrite every scenario-scoped BaseTableRef in `node` to scenario_table('<logical>', '<scenario>')
+//! Rewrite every scenario-scoped BaseTableRef in `node` to scenario_table('<logical>', '<scenario>'),
+//! and handle macro dispatch consistently across attached vs detached Tier 3 evaluation (P1-6).
 void RewriteToScenarioTable(ClientContext &context, Catalog &host_catalog, const string &scenario_name,
                             const string &default_schema, QueryNode &node) {
 	auto host_name = dc::Str(host_catalog.GetName());
+	auto attached = FindAttachedScenarioCatalog(context, scenario_name, host_name);
 	optional_ptr<Catalog> scenario_base_catalog = &host_catalog;
+	shared_ptr<const vector<ScenarioMacroRow>> macro_rows;
 	if (!StringUtil::CIEquals(scenario_name, "main")) {
 		auto reg = ScenarioRegistry::Lookup(context, host_catalog, scenario_name);
-		if (reg && !reg->base_catalog.empty()) {
-			scenario_base_catalog = Catalog::GetCatalogEntry(context, dc::Ident(reg->base_catalog));
+		if (reg) {
+			if (!reg->base_catalog.empty()) {
+				scenario_base_catalog = Catalog::GetCatalogEntry(context, dc::Ident(reg->base_catalog));
+			} else {
+				macro_rows = ScenarioMacros::Load(context, host_catalog, reg->scenario_id);
+			}
 		}
 	}
 
-	RewriteQueryTableRefs(node, [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
-		auto &base_ref = ref->Cast<BaseTableRef>();
-		auto target = scenario_compat::RefTarget(base_ref);
-		const auto &cat = target[0];
-		const auto &sch = target[1];
-		const auto &tbl = target[2];
-
-		if (!cat.empty() && !StringUtil::CIEquals(cat, host_name)) {
-			return; // foreign catalog: leave untouched (preserves its own AT clause if any)
+	auto on_function = [&](unique_ptr<ParsedExpression> &expr, bool is_table_fn) {
+		if (!macro_rows || macro_rows->empty()) {
+			return;
 		}
-		if (StringUtil::CIEquals(sch, ScenarioRegistry::SCHEMA_NAME)) {
-			return; // internal metadata schema: leave untouched
+		auto &call = expr->Cast<FunctionExpression>();
+		auto target = scenario_compat::RefTarget(call);
+		if (!target[0].empty() && !StringUtil::CIEquals(target[0], host_name)) {
+			return;
 		}
-		if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, tbl)) {
-			return; // lexical CTE reference
+		const string sch = target[1].empty() ? default_schema : target[1];
+		const string kind = is_table_fn ? "table" : "scalar";
+		if (!ScenarioMacros::Find(*macro_rows, sch, target[2], kind)) {
+			return;
 		}
-		const string eff_schema = sch.empty() ? default_schema : sch;
-		if (cat.empty() && sch.empty() && LooksLikeFilePath(tbl)) {
-			bool in_catalog = BaseEntryExists(context, host_catalog, eff_schema, tbl) ||
-			                  (scenario_base_catalog && BaseEntryExists(context, *scenario_base_catalog, eff_schema, tbl));
-			if (!in_catalog) {
-				return; // replacement scan file path (e.g. 'prices.parquet')
-			}
-		}
-		if (base_ref.at_clause) {
+		if (attached) {
+			scenario_compat::SetRefQualifier(call, dc::Str(attached->GetName()), sch);
+		} else {
 			throw InvalidInputException(
-			    "AT (VERSION | TIMESTAMP => ...) cannot be combined with scenario table rewriting for '%s'", tbl);
+			    "Scenario '%s' overrides macro '%s.%s', which requires the scenario to be attached for Tier 3 "
+			    "evaluation. Run ATTACH SCENARIO %s; first",
+			    scenario_name, sch, target[2], scenario_name);
 		}
+	};
 
-		auto logical_name = EncodeExplicitSchemaTable(eff_schema, tbl);
-		vector<unique_ptr<ParsedExpression>> args;
-		args.push_back(dc::ParsedConstant(Value(logical_name)));
-		args.push_back(dc::ParsedConstant(Value(scenario_name)));
+	RewriteQueryTableRefs(
+	    node,
+	    [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
+		    auto &base_ref = ref->Cast<BaseTableRef>();
+		    auto target = scenario_compat::RefTarget(base_ref);
+		    const auto &cat = target[0];
+		    const auto &sch = target[1];
+		    const auto &tbl = target[2];
 
-		auto tf_ref = make_uniq<TableFunctionRef>();
-		tf_ref->function = make_uniq<FunctionExpression>(dc::Ident("scenario_table"), std::move(args));
-		scenario_compat::CopyTableRefProperties(base_ref, *tf_ref);
-		if (tf_ref->alias.empty()) {
-			tf_ref->alias = dc::Ident(tbl);
-		}
-		ref = std::move(tf_ref);
-	});
+		    if (!cat.empty() && !StringUtil::CIEquals(cat, host_name)) {
+			    return; // foreign catalog: leave untouched (preserves its own AT clause if any)
+		    }
+		    if (StringUtil::CIEquals(sch, ScenarioRegistry::SCHEMA_NAME)) {
+			    return; // internal metadata schema: leave untouched
+		    }
+		    if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, tbl)) {
+			    return; // lexical CTE reference
+		    }
+		    const string eff_schema = sch.empty() ? default_schema : sch;
+		    if (cat.empty() && sch.empty() && LooksLikeFilePath(tbl)) {
+			    bool in_catalog =
+			        BaseEntryExists(context, host_catalog, eff_schema, tbl) ||
+			        (scenario_base_catalog && BaseEntryExists(context, *scenario_base_catalog, eff_schema, tbl));
+			    if (!in_catalog) {
+				    return; // replacement scan file path (e.g. 'prices.parquet')
+			    }
+		    }
+		    if (base_ref.at_clause) {
+			    throw InvalidInputException(
+			        "AT (VERSION | TIMESTAMP => ...) cannot be combined with scenario table rewriting for '%s'", tbl);
+		    }
+
+		    auto logical_name = EncodeExplicitSchemaTable(eff_schema, tbl);
+		    vector<unique_ptr<ParsedExpression>> args;
+		    args.push_back(dc::ParsedConstant(Value(logical_name)));
+		    args.push_back(dc::ParsedConstant(Value(scenario_name)));
+
+		    auto tf_ref = make_uniq<TableFunctionRef>();
+		    tf_ref->function = make_uniq<FunctionExpression>(dc::Ident("scenario_table"), std::move(args));
+		    scenario_compat::CopyTableRefProperties(base_ref, *tf_ref);
+		    if (tf_ref->alias.empty()) {
+			    tf_ref->alias = dc::Ident(tbl);
+		    }
+		    ref = std::move(tf_ref);
+	    },
+	    on_function);
 }
 
 //===----------------------------------------------------------------------===//
@@ -481,6 +679,12 @@ unique_ptr<TableRef> ScenarioTableBindReplace(ClientContext &context, TableFunct
 	if (!entry) {
 		if (StringUtil::CIEquals(scenario_name, "main")) {
 			return scenario_compat::MakeBaseTableRef(host_name, schema_part, table_part);
+		}
+		if (ScenarioRegistry::Lookup(context, host_catalog, raw_table)) {
+			throw InvalidInputException(
+			    "Scenario '%s' not found (did you swap the arguments? scenario_table takes (table_name, scenario) "
+			    "— try scenario_table('%s', '%s'))",
+			    scenario_name, scenario_name, raw_table);
 		}
 		throw InvalidInputException("Scenario '%s' not found", scenario_name);
 	}
@@ -526,7 +730,43 @@ unique_ptr<TableRef> ScenarioTableBindReplace(ClientContext &context, TableFunct
 
 	auto target = ScenarioDiff::ResolveTarget(context, scenario_name, logical_name);
 	auto merged_sql = ScenarioDiff::MergedRelationSQL(context, scenario_name, logical_name, target);
-	string sql = "SELECT " + ScenarioDiff::ColumnList(target.all_columns) + " FROM " + merged_sql;
+	// If the base table has VIRTUAL generated columns, recompute them in logical column order
+	// because delta/pre/merged_sql only carry physical columns.
+	optional_ptr<Catalog> base_catalog = &host_catalog;
+	if (!entry->base_catalog.empty()) {
+		base_catalog = Catalog::GetCatalogEntry(context, dc::Ident(entry->base_catalog));
+	}
+	optional_ptr<TableCatalogEntry> logical_base;
+	if (base_catalog) {
+		logical_base =
+		    dc::GetEntry<TableCatalogEntry>(*base_catalog, context, schema_part, table_part, OnEntryNotFound::RETURN_NULL);
+	}
+	string select_list = ScenarioDiff::ColumnList(target.all_columns);
+	if (logical_base) {
+		bool has_generated = false;
+		for (auto &col : logical_base->GetColumns().Logical()) {
+			if (col.Generated()) {
+				has_generated = true;
+				break;
+			}
+		}
+		if (has_generated) {
+			string proj;
+			for (auto &col : logical_base->GetColumns().Logical()) {
+				if (!proj.empty()) {
+					proj += ", ";
+				}
+				if (col.Generated() && scenario_compat::HasGeneratedExpression(col)) {
+					proj += "CAST((" + col.GeneratedExpression().ToString() + ") AS " + col.Type().ToString() +
+					        ") AS " + Q(dc::Str(col.Name()));
+				} else {
+					proj += Q(dc::Str(col.Name()));
+				}
+			}
+			select_list = proj;
+		}
+	}
+	string sql = "SELECT " + select_list + " FROM " + merged_sql;
 	return ScenarioDiff::SQLToSubquery(context, sql);
 }
 
@@ -561,6 +801,11 @@ unique_ptr<TableRef> ScenarioCompareBindReplace(ClientContext &context, TableFun
 	}
 
 	auto statements = dc::ParseStatements(context, query_sql);
+	if (statements.size() == 1 && statements[0]->type == StatementType::MULTI_STATEMENT) {
+		throw InvalidInputException(
+		    "scenario_compare query_sql cannot contain an unbounded dynamic PIVOT (DuckDB plans it as a "
+		    "multi-statement); wrap the outer query in PIVOT (...) instead or specify explicit IN (...) values");
+	}
 	if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("scenario_compare query_sql must be a single SELECT statement");
 	}
@@ -613,6 +858,11 @@ unique_ptr<TableRef> ScenarioEvalBindReplace(ClientContext &context, TableFuncti
 	}
 
 	auto statements = dc::ParseStatements(context, query_sql);
+	if (statements.size() == 1 && statements[0]->type == StatementType::MULTI_STATEMENT) {
+		throw InvalidInputException(
+		    "scenario_eval query_sql cannot contain an unbounded dynamic PIVOT (DuckDB plans it as a "
+		    "multi-statement); wrap the outer query in PIVOT (...) instead or specify explicit IN (...) values");
+	}
 	if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("scenario_eval query_sql must be a single SELECT statement");
 	}
@@ -655,6 +905,24 @@ struct WhatIfTargetInfo {
 	}
 };
 
+//! DuckDB parses 2-part `cat.tbl` as (catalog="", schema="cat", table="tbl").
+//! When `cat` is empty and `sch` is non-empty, if `sch` is not a schema in
+//! `default_db` and is an attached catalog, promote it to (catalog=sch, schema=DEFAULT_SCHEMA).
+void NormalizeTwoPartCatalogRef(ClientContext &context, const string &default_db, string &cat, string &sch) {
+	if (!cat.empty() || sch.empty()) {
+		return;
+	}
+	if (auto def_cat = Catalog::GetCatalogEntry(context, dc::Ident(default_db))) {
+		if (def_cat->GetSchema(context, dc::Ident(sch), OnEntryNotFound::RETURN_NULL)) {
+			return;
+		}
+	}
+	if (Catalog::GetCatalogEntry(context, dc::Ident(sch))) {
+		cat = sch;
+		sch = DEFAULT_SCHEMA;
+	}
+}
+
 string MakeWhatIfTargetKey(const string &catalog_norm, const string &schema_name, const string &table_name,
                            bool is_file) {
 	if (is_file) {
@@ -667,10 +935,13 @@ string MakeWhatIfTargetKey(const string &catalog_norm, const string &schema_name
 WhatIfTargetInfo ResolveWhatIfTarget(ClientContext &context, const string &default_db, const string &active_schema,
                                      const string &raw_catalog, const string &raw_schema, const string &raw_table) {
 	WhatIfTargetInfo info;
-	const string lookup_catalog = raw_catalog.empty() ? default_db : raw_catalog;
+	string eff_catalog = raw_catalog;
+	string eff_schema = raw_schema;
+	NormalizeTwoPartCatalogRef(context, default_db, eff_catalog, eff_schema);
+	const string lookup_catalog = eff_catalog.empty() ? default_db : eff_catalog;
 	const string key_catalog =
-	    (raw_catalog.empty() || StringUtil::CIEquals(raw_catalog, default_db)) ? string() : raw_catalog;
-	const string lookup_schema = raw_schema.empty() ? active_schema : raw_schema;
+	    (eff_catalog.empty() || StringUtil::CIEquals(eff_catalog, default_db)) ? string() : eff_catalog;
+	const string lookup_schema = eff_schema.empty() ? active_schema : eff_schema;
 
 	optional_ptr<CatalogEntry> found_entry;
 	auto cat_ptr = Catalog::GetCatalogEntry(context, dc::Ident(lookup_catalog));
@@ -684,7 +955,7 @@ WhatIfTargetInfo ResolveWhatIfTarget(ClientContext &context, const string &defau
 
 	if (found_entry && found_entry->type == CatalogType::TABLE_ENTRY) {
 		auto &tbl = found_entry->Cast<TableCatalogEntry>();
-		info.catalog_name = raw_catalog.empty() ? dc::Str(cat_ptr->GetName()) : raw_catalog;
+		info.catalog_name = eff_catalog.empty() ? dc::Str(cat_ptr->GetName()) : eff_catalog;
 		info.effective_schema = dc::Str(tbl.ParentSchema().name);
 		info.canonical_table = dc::Str(tbl.name);
 		info.is_file = false;
@@ -698,7 +969,7 @@ WhatIfTargetInfo ResolveWhatIfTarget(ClientContext &context, const string &defau
 			wcol.is_generated = col.Generated();
 			if (wcol.is_generated) {
 				info.has_generated = true;
-				if (col.HasGeneratedExpression()) {
+				if (scenario_compat::HasGeneratedExpression(col)) {
 					wcol.gen_expr_sql = col.GeneratedExpression().ToString();
 				}
 			} else if (col.HasDefaultValue()) {
@@ -711,14 +982,14 @@ WhatIfTargetInfo ResolveWhatIfTarget(ClientContext &context, const string &defau
 	}
 
 	if (found_entry && found_entry->type == CatalogType::VIEW_ENTRY) {
-		info.catalog_name = raw_catalog.empty() ? dc::Str(cat_ptr->GetName()) : raw_catalog;
+		info.catalog_name = eff_catalog.empty() ? dc::Str(cat_ptr->GetName()) : eff_catalog;
 		info.effective_schema = dc::Str(found_entry->ParentSchema().name);
 		info.canonical_table = dc::Str(found_entry->name);
 		info.is_file = false;
 		info.initial_source_sql =
 		    Q(dc::Str(cat_ptr->GetName())) + "." + Q(info.effective_schema) + "." + Q(info.canonical_table);
 		info.key = MakeWhatIfTargetKey(key_catalog, info.effective_schema, info.canonical_table, false);
-	} else if (raw_catalog.empty() && (raw_schema.empty() || StringUtil::CIEquals(raw_schema, DEFAULT_SCHEMA)) &&
+	} else if (eff_catalog.empty() && (eff_schema.empty() || StringUtil::CIEquals(eff_schema, DEFAULT_SCHEMA)) &&
 	           LooksLikeFilePath(raw_table)) {
 		info.catalog_name.clear();
 		info.effective_schema.clear();
@@ -727,12 +998,12 @@ WhatIfTargetInfo ResolveWhatIfTarget(ClientContext &context, const string &defau
 		info.initial_source_sql = QL(raw_table);
 		info.key = MakeWhatIfTargetKey("", "", raw_table, true);
 	} else {
-		info.catalog_name = raw_catalog;
+		info.catalog_name = eff_catalog;
 		info.effective_schema = lookup_schema;
 		info.canonical_table = raw_table;
 		info.is_file = false;
-		info.initial_source_sql = (raw_catalog.empty() ? "" : Q(raw_catalog) + ".") +
-		                          (raw_schema.empty() ? "" : Q(raw_schema) + ".") + Q(raw_table);
+		info.initial_source_sql = (eff_catalog.empty() ? "" : Q(eff_catalog) + ".") +
+		                          (eff_schema.empty() ? "" : Q(eff_schema) + ".") + Q(raw_table);
 		info.key = MakeWhatIfTargetKey(key_catalog, info.effective_schema, info.canonical_table, false);
 	}
 
@@ -810,51 +1081,211 @@ string FormatCteList(const vector<pair<string, string>> &cte_defs) {
 	return sql;
 }
 
-void RewriteToWhatIfCtes(const string &default_db, const string &active_schema,
-                         const unordered_map<string, string> &current_cte, QueryNode &node) {
-	RewriteQueryTableRefs(node, [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
-		auto &base_ref = ref->Cast<BaseTableRef>();
-		auto target = scenario_compat::RefTarget(base_ref);
-		const auto &cat = target[0];
-		const auto &sch = target[1];
-		const auto &tbl = target[2];
-
-		if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, tbl)) {
-			return;
+bool StartsWithTruncateKeyword(const string &sql) {
+	idx_t i = 0;
+	while (i < sql.size()) {
+		while (i < sql.size() && StringUtil::CharacterIsSpace(sql[i])) {
+			i++;
 		}
-		const string key_cat =
-		    (cat.empty() || StringUtil::CIEquals(cat, default_db)) ? string() : cat;
-		auto it = current_cte.find(MakeWhatIfTargetKey(key_cat, sch.empty() ? active_schema : sch, tbl, false));
-		if (it == current_cte.end() && key_cat.empty() && sch.empty()) {
-			it = current_cte.find(MakeWhatIfTargetKey("", "", tbl, true));
+		if (i + 1 < sql.size() && sql[i] == '-' && sql[i + 1] == '-') {
+			i += 2;
+			while (i < sql.size() && sql[i] != '\n') {
+				i++;
+			}
+			continue;
 		}
-		if (it == current_cte.end()) {
-			return;
+		if (i + 1 < sql.size() && sql[i] == '/' && sql[i + 1] == '*') {
+			i += 2;
+			while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
+				i++;
+			}
+			i = (i + 1 < sql.size()) ? i + 2 : sql.size();
+			continue;
 		}
-		if (base_ref.at_clause) {
-			throw InvalidInputException("AT (VERSION | TIMESTAMP => ...) cannot be combined with WHAT IF on '%s'", tbl);
-		}
-		if (base_ref.alias.empty()) {
-			base_ref.alias = dc::Ident(tbl);
-		}
-		scenario_compat::SetBaseTableTarget(base_ref, "", "", it->second);
-	});
+		break;
+	}
+	idx_t start = i;
+	while (i < sql.size() && (StringUtil::CharacterIsAlpha(sql[i]) || sql[i] == '_')) {
+		i++;
+	}
+	return StringUtil::CIEquals(sql.substr(start, i - start), "TRUNCATE");
 }
 
-void RewriteExpressionToWhatIfCtes(const string &default_db, const string &active_schema,
+bool MacroBodyTouchesWhatIfTarget(ClientContext &context, const string &lookup_db, const string &lookup_schema,
+                                  const string &macro_name, bool is_table_fn,
+                                  const unordered_map<string, string> &current_cte, const string &default_db,
+                                  const string &active_schema, case_insensitive_set_t &visited_macros) {
+	auto visit_key = (is_table_fn ? "T:" : "S:") + lookup_db + "." + lookup_schema + "." + macro_name;
+	if (!visited_macros.insert(visit_key).second) {
+		return false;
+	}
+	auto cat_ptr = Catalog::GetCatalogEntry(context, dc::Ident(lookup_db));
+	if (!cat_ptr) {
+		return false;
+	}
+	auto sch_ptr = cat_ptr->GetSchema(context, dc::Ident(lookup_schema), OnEntryNotFound::RETURN_NULL);
+	if (!sch_ptr) {
+		return false;
+	}
+	auto entry_type = is_table_fn ? CatalogType::TABLE_MACRO_ENTRY : CatalogType::MACRO_ENTRY;
+	EntryLookupInfo lookup(entry_type, dc::EntryName(macro_name));
+	auto entry = sch_ptr->LookupEntry(cat_ptr->GetCatalogTransaction(context), lookup);
+	if (!entry || entry->type != entry_type) {
+		return false;
+	}
+	auto info = entry->GetInfo();
+	auto &macro_info = info->Cast<CreateMacroInfo>();
+	bool touches = false;
+	auto check_ref = [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
+		auto &base_ref = ref->Cast<BaseTableRef>();
+		auto target = scenario_compat::RefTarget(base_ref);
+		string cat = target[0];
+		string sch = target[1];
+		if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, target[2])) {
+			return;
+		}
+		NormalizeTwoPartCatalogRef(context, default_db, cat, sch);
+		const string key_cat = (cat.empty() || StringUtil::CIEquals(cat, default_db)) ? string() : cat;
+		auto eff_sch = sch.empty() ? active_schema : sch;
+		if (current_cte.count(MakeWhatIfTargetKey(key_cat, eff_sch, target[2], false)) > 0) {
+			touches = true;
+		}
+	};
+	auto check_fn = [&](unique_ptr<ParsedExpression> &fn_expr, bool nested_is_table) {
+		auto &call = fn_expr->Cast<FunctionExpression>();
+		auto target = scenario_compat::RefTarget(call);
+		auto next_db = target[0].empty() ? lookup_db : target[0];
+		auto next_sch = target[1].empty() ? lookup_schema : target[1];
+		if (MacroBodyTouchesWhatIfTarget(context, next_db, next_sch, target[2], nested_is_table, current_cte,
+		                                 default_db, active_schema, visited_macros)) {
+			touches = true;
+		}
+	};
+	vector<case_insensitive_set_t> empty_stack;
+	for (auto &fn : macro_info.macros) {
+		if (touches) {
+			break;
+		}
+		if (fn->type == MacroType::SCALAR_MACRO) {
+			auto expr_copy = fn->Cast<ScalarMacroFunction>().expression->Copy();
+			RewriteExpressionWithFn(expr_copy, empty_stack, check_ref, check_fn, false);
+		} else if (fn->type == MacroType::TABLE_MACRO) {
+			auto &qnode = fn->Cast<TableMacroFunction>().query_node;
+			if (qnode) {
+				auto node_copy = qnode->Copy();
+				RewriteQueryTableRefs(*node_copy, check_ref, check_fn);
+			}
+		}
+	}
+	return touches;
+}
+
+void RewriteToWhatIfCtes(ClientContext &context, const string &default_db, const string &active_schema,
+                         const unordered_map<string, string> &current_cte, QueryNode &node,
+                         case_insensitive_set_t &visited_views, bool &rewrote_any,
+                         const string &cte_prefix_sql = string()) {
+	auto on_fn = [&](unique_ptr<ParsedExpression> &expr, bool is_table_fn) {
+		auto &call = expr->Cast<FunctionExpression>();
+		auto target = scenario_compat::RefTarget(call);
+		auto lookup_db = target[0].empty() ? default_db : target[0];
+		auto lookup_sch = target[1].empty() ? active_schema : target[1];
+		case_insensitive_set_t visited_macros;
+		if (MacroBodyTouchesWhatIfTarget(context, lookup_db, lookup_sch, target[2], is_table_fn, current_cte,
+		                                 default_db, active_schema, visited_macros)) {
+			throw InvalidInputException(
+			    "WHAT IF cannot propagate mutations into macro '%s'; inline the macro expression or use a "
+			    "persistent scenario (CREATE SCENARIO) instead",
+			    target[2]);
+		}
+	};
+	RewriteQueryTableRefs(
+	    node,
+	    [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
+		    auto &base_ref = ref->Cast<BaseTableRef>();
+		    auto target = scenario_compat::RefTarget(base_ref);
+		    string cat = target[0];
+		    string sch = target[1];
+		    const auto &tbl = target[2];
+
+		    if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, tbl)) {
+			    return;
+		    }
+		    NormalizeTwoPartCatalogRef(context, default_db, cat, sch);
+		    const string key_cat = (cat.empty() || StringUtil::CIEquals(cat, default_db)) ? string() : cat;
+		    auto it = current_cte.find(MakeWhatIfTargetKey(key_cat, sch.empty() ? active_schema : sch, tbl, false));
+		    if (it == current_cte.end() && key_cat.empty() && sch.empty()) {
+			    it = current_cte.find(MakeWhatIfTargetKey("", "", tbl, true));
+		    }
+		    if (it != current_cte.end()) {
+			    if (base_ref.at_clause) {
+				    throw InvalidInputException("AT (VERSION | TIMESTAMP => ...) cannot be combined with WHAT IF on '%s'",
+				                                tbl);
+			    }
+			    if (base_ref.alias.empty()) {
+				    base_ref.alias = dc::Ident(tbl);
+			    }
+			    scenario_compat::SetBaseTableTarget(base_ref, "", "", it->second);
+			    rewrote_any = true;
+			    return;
+		    }
+		    // Not directly modified: check if it is a view whose definition reads a modified table (P1-3)
+		    auto lookup_db = cat.empty() ? default_db : cat;
+		    auto lookup_sch = sch.empty() ? active_schema : sch;
+		    auto cat_ptr = Catalog::GetCatalogEntry(context, dc::Ident(lookup_db));
+		    if (!cat_ptr) {
+			    return;
+		    }
+		    auto sch_ptr = cat_ptr->GetSchema(context, dc::Ident(lookup_sch), OnEntryNotFound::RETURN_NULL);
+		    if (!sch_ptr) {
+			    return;
+		    }
+		    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, dc::EntryName(tbl));
+		    auto entry = sch_ptr->LookupEntry(cat_ptr->GetCatalogTransaction(context), lookup);
+		    if (!entry || entry->type != CatalogType::VIEW_ENTRY) {
+			    return;
+		    }
+		    auto view_key = lookup_db + "." + lookup_sch + "." + tbl;
+		    if (visited_views.count(view_key) > 0) {
+			    return;
+		    }
+		    visited_views.insert(view_key);
+		    auto &view = entry->Cast<ViewCatalogEntry>();
+		    auto view_select = unique_ptr_cast<SQLStatement, SelectStatement>(view.GetQuery().Copy());
+		    bool child_rewrote = false;
+		    RewriteToWhatIfCtes(context, default_db, lookup_sch, current_cte, *view_select->node, visited_views,
+		                        child_rewrote, cte_prefix_sql);
+		    visited_views.erase(view_key);
+		    if (child_rewrote) {
+			    auto subq = make_uniq<SubqueryRef>(std::move(view_select));
+			    scenario_compat::CopyTableRefProperties(base_ref, *subq);
+			    if (subq->alias.empty()) {
+				    subq->alias = dc::Ident(tbl);
+			    }
+			    if (subq->column_name_alias.empty() && !view.aliases.empty()) {
+				    subq->column_name_alias = view.aliases;
+			    }
+			    ref = std::move(subq);
+			    rewrote_any = true;
+		    }
+	    },
+	    on_fn);
+}
+
+void RewriteExpressionToWhatIfCtes(ClientContext &context, const string &default_db, const string &active_schema,
                                    const unordered_map<string, string> &current_cte,
                                    unique_ptr<ParsedExpression> &expr) {
 	vector<case_insensitive_set_t> empty_stack;
-	RewriteExpression(expr, empty_stack,
+	RewriteExpressionWithFn(expr, empty_stack,
 	                  [&](unique_ptr<TableRef> &ref, const vector<case_insensitive_set_t> &cte_stack) {
 		                  auto &base_ref = ref->Cast<BaseTableRef>();
 		                  auto target = scenario_compat::RefTarget(base_ref);
-		                  const auto &cat = target[0];
-		                  const auto &sch = target[1];
+		                  string cat = target[0];
+		                  string sch = target[1];
 		                  const auto &tbl = target[2];
 		                  if (cat.empty() && sch.empty() && IsInCteScope(cte_stack, tbl)) {
 			                  return;
 		                  }
+		                  NormalizeTwoPartCatalogRef(context, default_db, cat, sch);
 		                  const string key_cat =
 		                      (cat.empty() || StringUtil::CIEquals(cat, default_db)) ? string() : cat;
 		                  auto it = current_cte.find(
@@ -873,7 +1304,8 @@ void RewriteExpressionToWhatIfCtes(const string &default_db, const string &activ
 			                  base_ref.alias = dc::Ident(tbl);
 		                  }
 		                  scenario_compat::SetBaseTableTarget(base_ref, "", "", it->second);
-	                  });
+	                  },
+	                  nullptr, false);
 }
 
 unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunctionBindInput &input) {
@@ -903,12 +1335,20 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 		throw InvalidInputException("scenario_what_if dml_sql must contain at least one DML statement");
 	}
 	auto query_stmts = dc::ParseStatements(context, query_sql);
+	if (query_stmts.size() == 1 && query_stmts[0]->type == StatementType::MULTI_STATEMENT) {
+		throw InvalidInputException(
+		    "scenario_what_if query_sql cannot contain an unbounded dynamic PIVOT (DuckDB plans it as a "
+		    "multi-statement); wrap the outer query in PIVOT (...) instead or specify explicit IN (...) values");
+	}
 	if (query_stmts.size() != 1 || query_stmts[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("scenario_what_if query_sql must be a single SELECT statement");
 	}
 	auto orig_query = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(query_stmts[0]));
 
-	const string default_db = dc::Str(DatabaseManager::GetDefaultDatabase(context));
+	string default_db = scenario_compat::ResolveActiveCatalog(context);
+	if (default_db.empty()) {
+		default_db = dc::Str(DatabaseManager::GetDefaultDatabase(context));
+	}
 	const string active_schema = scenario_compat::ResolveActiveSchema(context);
 	unordered_map<string, WhatIfTargetInfo> target_cache;
 	unordered_map<string, string> current_cte;
@@ -916,20 +1356,23 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 
 	auto get_or_resolve_target = [&](const string &raw_cat, const string &raw_sch,
 	                                 const string &raw_tbl) -> const WhatIfTargetInfo & {
-		const string key_cat = (raw_cat.empty() || StringUtil::CIEquals(raw_cat, default_db)) ? string() : raw_cat;
-		const string norm_key = MakeWhatIfTargetKey(key_cat, raw_sch.empty() ? active_schema : raw_sch, raw_tbl, false);
+		string cat = raw_cat;
+		string sch = raw_sch;
+		NormalizeTwoPartCatalogRef(context, default_db, cat, sch);
+		const string key_cat = (cat.empty() || StringUtil::CIEquals(cat, default_db)) ? string() : cat;
+		const string norm_key = MakeWhatIfTargetKey(key_cat, sch.empty() ? active_schema : sch, raw_tbl, false);
 		auto it = target_cache.find(norm_key);
 		if (it != target_cache.end()) {
 			return it->second;
 		}
 		const string file_key = MakeWhatIfTargetKey("", "", raw_tbl, true);
-		if (key_cat.empty() && (raw_sch.empty() || StringUtil::CIEquals(raw_sch, DEFAULT_SCHEMA))) {
+		if (key_cat.empty() && (sch.empty() || StringUtil::CIEquals(sch, DEFAULT_SCHEMA))) {
 			auto fit = target_cache.find(file_key);
 			if (fit != target_cache.end()) {
 				return fit->second;
 			}
 		}
-		auto resolved = ResolveWhatIfTarget(context, default_db, active_schema, raw_cat, raw_sch, raw_tbl);
+		auto resolved = ResolveWhatIfTarget(context, default_db, active_schema, cat, sch, raw_tbl);
 		auto &stored = target_cache[resolved.key] = std::move(resolved);
 		return stored;
 	};
@@ -945,6 +1388,11 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 	for (auto &stmt : dml_stmts) {
 		switch (stmt->type) {
 		case StatementType::DELETE_STATEMENT: {
+			if (StartsWithTruncateKeyword(stmt->query)) {
+				throw InvalidInputException(
+				    "WHAT IF does not support TRUNCATE; use DELETE FROM <table> or a persistent scenario "
+				    "(CREATE SCENARIO) instead");
+			}
 			auto &del_stmt = stmt->Cast<DeleteStatement>();
 			if (scenario_compat::HasDmlCteMap(del_stmt)) {
 				throw InvalidInputException(
@@ -982,7 +1430,7 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 				auto cond = del.condition->Copy();
 				NormalizeTargetColumnRefs(*cond, target.catalog_name, target.effective_schema, target.canonical_table,
 				                          eff_alias);
-				RewriteExpressionToWhatIfCtes(default_db, active_schema, current_cte, cond);
+				RewriteExpressionToWhatIfCtes(context, default_db, active_schema, current_cte, cond);
 				cte_sql = "SELECT * FROM " + prev_src + " AS " + Q(eff_alias) + " WHERE NOT COALESCE((" +
 				          cond->ToString() + "), false)";
 			}
@@ -1050,7 +1498,7 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 					auto expr_copy = rhs->Copy();
 					NormalizeTargetColumnRefs(*expr_copy, target.catalog_name, target.effective_schema,
 					                          target.canonical_table, eff_alias);
-					RewriteExpressionToWhatIfCtes(default_db, active_schema, current_cte, expr_copy);
+					RewriteExpressionToWhatIfCtes(context, default_db, active_schema, current_cte, expr_copy);
 					updated_expr_sql[col_idx.GetIndex()] = expr_copy->ToString();
 				}
 			}
@@ -1061,7 +1509,7 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 				auto cond_copy = upd.set_info->condition->Copy();
 				NormalizeTargetColumnRefs(*cond_copy, target.catalog_name, target.effective_schema,
 				                          target.canonical_table, eff_alias);
-				RewriteExpressionToWhatIfCtes(default_db, active_schema, current_cte, cond_copy);
+				RewriteExpressionToWhatIfCtes(context, default_db, active_schema, current_cte, cond_copy);
 				cond_sql = cond_copy->ToString();
 			}
 
@@ -1191,12 +1639,15 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 							const auto &col = target.columns[target_col_indices[j]];
 							row[j] = ParseSingleExpression(col.has_default ? col.default_sql : "NULL");
 						} else {
-							RewriteExpressionToWhatIfCtes(default_db, active_schema, current_cte, row[j]);
+							RewriteExpressionToWhatIfCtes(context, default_db, active_schema, current_cte, row[j]);
 						}
 					}
 				}
 			} else {
-				RewriteToWhatIfCtes(default_db, active_schema, current_cte, *cloned_src->node);
+				case_insensitive_set_t visited_views;
+				bool rewrote_any = false;
+				RewriteToWhatIfCtes(context, default_db, active_schema, current_cte, *cloned_src->node, visited_views,
+				                    rewrote_any);
 				string chk_sql;
 				if (!cte_defs.empty()) {
 					chk_sql = "WITH " + FormatCteList(cte_defs) + " ";
@@ -1280,7 +1731,10 @@ unique_ptr<TableRef> ScenarioWhatIfBindReplace(ClientContext &context, TableFunc
 	}
 
 	auto rewritten_query = unique_ptr_cast<SQLStatement, SelectStatement>(orig_query->Copy());
-	RewriteToWhatIfCtes(default_db, active_schema, current_cte, *rewritten_query->node);
+	case_insensitive_set_t visited_views;
+	bool rewrote_any = false;
+	RewriteToWhatIfCtes(context, default_db, active_schema, current_cte, *rewritten_query->node, visited_views,
+	                    rewrote_any);
 
 	const string what_if_sql = "WITH " + FormatCteList(cte_defs) + " SELECT * FROM (" + rewritten_query->ToString() +
 	                           ") AS __anofox_wif_out";

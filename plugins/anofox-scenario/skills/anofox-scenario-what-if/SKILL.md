@@ -52,9 +52,9 @@ the user's yes first. Drop only scenarios created in this conversation, or after
 - **Qualify writes (`opt.demand`).** Plain `demand` is the real table. `USE SCENARIO opt` /
   `USE opt` unwraps the host catalog so `SHOW SCENARIOS`, `DIFF SCENARIO`, `MERGE SCENARIO`,
   and `scenario_*()` keep working (`USE memory` switches back).
-- **Tier 3 doesn't rewrite branched macros.** `COMPARE SCENARIOS`, `IN SCENARIO`, and
-  unattached `scenario_table` over views rewrite tables/views only — attach and call
-  `opt.my_macro(...)` for branched macros.
+- **Tier 3 macro dispatch needs `ATTACH`.** Attached scenarios dispatch overridden macros in
+  `COMPARE SCENARIOS`, `IN SCENARIO`, and `scenario_table` over views; detached scenarios
+  error until attached.
 - **No table DDL inside a scenario** (macros excepted). Keep helper tables in `main` or `TEMP`.
 - **Diff direction:** `scenario_diff(a, b, 't')` / `DIFF SCENARIO a AGAINST|TO|VS b ON t`
   takes `old` from `a` and `new` from `b`; `'main'` is the real table.
@@ -146,7 +146,8 @@ PIVOT (
     )
 ) ON scenario USING sum(total_qty) ORDER BY region;
 
--- Ephemeral WHAT IF (zero __anofox_scenario writes; does NOT enforce constraints)
+-- Ephemeral WHAT IF (zero __anofox_scenario writes; no constraints; views expand, macros over modified tables error)
+-- CLI safety: never end a line with ';' inside multi-line WHAT IF (...) or later DML runs against the LIVE DB!
 WHAT IF (UPDATE demand SET qty = qty * 0.9 WHERE region = 'EU')
 COMPARE (SELECT region, sum(qty) AS total_qty FROM demand GROUP BY region);
 

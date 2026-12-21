@@ -418,7 +418,7 @@ cd anofox-scenario
 
 GEN=ninja make          # fast incremental build
 make debug              # debug build with symbols
-make test               # 3,800+ assertions across 65 test files (63 SQL + 2 C++)
+make test               # 3,800+ assertions across 66 test files (64 SQL + 2 C++)
 GEN=ninja make release && make check-docs && make check-examples
 scripts/check_compat_stray_headers.sh
 
@@ -447,11 +447,13 @@ Internals & architecture: [docs/architecture/README.md](docs/architecture/README
 - **Keyless tables:** tables without a PK or `WITH KEYS` / `key_columns :=` use bag semantics.
 - **Overlay isolation:** default delta scenarios show live base edits on untouched rows — use
   `MATERIALIZED` or `OVER <ducklake>` for complete isolation.
-- **`WHAT IF` scope:** pure algebraic CTE rewrite does **not** enforce table constraints and
+- **`WHAT IF` scope:** pure algebraic CTE rewrite does **not** enforce table constraints,
   rejects `UPDATE ... FROM`, `DELETE ... USING`, `MERGE INTO`, `ON CONFLICT`, `TRUNCATE`,
-  `RETURNING`, tuple `SET`, and DML CTEs.
-- **Tier 3 macro dispatch:** `COMPARE SCENARIOS`, `IN SCENARIO`, and unattached
-  `scenario_table` over views rewrite tables/views only, not branched macros.
+  `RETURNING`, tuple `SET`, DML CTEs, and macros reading modified tables (views expand). In
+  DuckDB's CLI, avoid line-ending `;` inside multi-line `WHAT IF (...)` or the following
+  statement executes against the **live database**.
+- **Tier 3 macro dispatch:** attached scenarios dispatch overridden macros in `COMPARE SCENARIOS`,
+  `IN SCENARIO`, and `scenario_table` over views; detached scenarios error until attached.
 - **DuckLake:** merge requires autocommit; keyed `DELETE ... RETURNING` and any
   `MERGE INTO ... RETURNING` on non-DuckDB bases are not supported yet.
 

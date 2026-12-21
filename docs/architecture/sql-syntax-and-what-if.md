@@ -105,10 +105,9 @@ multiplicity, and shape validation as `scenario_diff`.
   `BaseTableRef`s with `RewriteToScenarioTable` (skipping CTEs, qualified foreign refs, and
   file paths; respecting active non-`main` schema), and for `scenario_compare` wrap each arm
   with `'<name>' AS scenario` joined by `UNION ALL`.
-- **Known limitation:** `RewriteToScenarioTable` rewrites `BaseTableRef`s only — it does
-  **not** rewrite scalar/table macro `FunctionExpression` calls. Branched macros are therefore
-  not dispatched inside `COMPARE SCENARIOS`, `IN SCENARIO`, or unattached `scenario_table`
-  over views.
+- **Macro dispatch:** `RewriteToScenarioTable` rewrites calls to scenario-overridden macros
+  through the attached scenario catalog when the scenario is attached, and raises an explicit
+  error asking to `ATTACH SCENARIO` first when the scenario is detached.
 
 ---
 
@@ -126,8 +125,11 @@ chain of read-only CTEs:
    - `UPDATE t SET c = e [WHERE p]` → `CASE WHEN coalesce(p, false) THEN e ELSE c END AS c`
    - `DELETE FROM t [WHERE p]` → `WHERE NOT coalesce(p, false)` (preserves `NULL` rows!)
    - `INSERT INTO t [(cols)] VALUES (...) | SELECT ...` → `<prev_t> UNION ALL <projected>`
-3. **Subquery rewriting (`RewriteExpressionToWhatIfCtes`):** scalar/correlated subqueries
-   inside `SET` or `WHERE` see earlier chained `WHAT IF` CTEs.
+3. **Subquery, view & macro handling (`RewriteExpressionToWhatIfCtes`,
+   `RewriteToWhatIfCtes`, `MacroBodyTouchesWhatIfTarget`):** scalar/correlated subqueries
+   inside `SET` or `WHERE` see earlier chained `WHAT IF` CTEs; views whose definition reads a
+   modified table expand into rewritten subqueries (cycle-guarded); scalar/table macros whose
+   body reads a modified table fail with an explicit error.
 4. **Generated-column recomputation:** tables with generated columns wrap modifications in an
    outer `__anofox_gen_src` projection that recomputes generated expressions from updated or
    inserted values (direct writes to generated columns are refused).

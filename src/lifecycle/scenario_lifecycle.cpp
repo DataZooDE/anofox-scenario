@@ -31,6 +31,9 @@ void ValidateScenarioName(const string &name) {
 	if (name.empty()) {
 		throw InvalidInputException("Scenario name cannot be empty");
 	}
+	if (StringUtil::CIEquals(name, "main")) {
+		throw InvalidInputException("Scenario name 'main' is reserved for the base database");
+	}
 	if (name.size() > 63) {
 		throw InvalidInputException("Scenario name '%s' exceeds the maximum length of 63 characters", name);
 	}
@@ -90,22 +93,68 @@ void ParseKeyColumnsParam(const Value &value, map<string, vector<string>> &out) 
 	}
 }
 
-//! Shared typo-safety checks for a declared key against its base table
-void ValidateDeclaredKey(const TableCatalogEntry &base_table, const vector<string> &columns) {
+//! Shared typo-safety & uniqueness checks for a declared key against its base table
+void ValidateDeclaredKey(ClientContext &context, const TableCatalogEntry &base_table, const vector<string> &columns) {
 	auto table_name = ScenarioDelta::LogicalName(base_table);
 	if (base_table.HasPrimaryKey()) {
 		throw InvalidInputException("key_columns declared for table '%s', but it already has a PRIMARY KEY",
 		                            table_name);
 	}
 	case_insensitive_set_t seen;
+	vector<idx_t> phys_cols;
 	for (auto &column_name : columns) {
 		if (!base_table.ColumnExists(dc::Ident(column_name))) {
 			throw InvalidInputException("key_columns for table '%s': column '%s' does not exist", table_name,
 			                            column_name);
 		}
+		auto &col = base_table.GetColumn(dc::Ident(column_name));
+		if (col.Generated()) {
+			throw InvalidInputException("key_columns for table '%s': generated column '%s' cannot be used as a key",
+			                            table_name, column_name);
+		}
 		if (!seen.insert(column_name).second) {
 			throw InvalidInputException("key_columns for table '%s': column '%s' is listed twice", table_name,
 			                            column_name);
+		}
+		phys_cols.push_back(col.Physical().index);
+	}
+	if (base_table.IsDuckTable()) {
+		auto &base_duck = base_table.Cast<DuckTableEntry>();
+		vector<StorageIndex> scan_cols;
+		vector<LogicalType> scan_types;
+		vector<idx_t> key_positions;
+		for (idx_t k = 0; k < phys_cols.size(); k++) {
+			scan_cols.emplace_back(phys_cols[k]);
+			scan_types.push_back(base_table.GetColumns().GetColumn(PhysicalIndex(phys_cols[k])).Type());
+			key_positions.push_back(k);
+		}
+		unordered_set<string> seen_keys;
+		bool has_null = false;
+		bool has_dup = false;
+		ScenarioDelta::ScanTableRows(context, const_cast<DuckTableEntry &>(base_duck), std::move(scan_cols),
+		                             scan_types, [&](DataChunk &chunk, idx_t row) {
+			                             for (auto pos : key_positions) {
+				                             if (chunk.GetValue(pos, row).IsNull()) {
+					                             has_null = true;
+					                             return false;
+				                             }
+			                             }
+			                             if (!seen_keys.insert(ScenarioDelta::MakeKey(chunk, row, key_positions))
+			                                      .second) {
+				                             has_dup = true;
+				                             return false;
+			                             }
+			                             return true;
+		                             });
+		if (has_null) {
+			throw ConstraintException(
+			    "key_columns for table '%s': base table contains NULL values in declared key (%s)", table_name,
+			    StringUtil::Join(columns, ", "));
+		}
+		if (has_dup) {
+			throw ConstraintException(
+			    "key_columns for table '%s': base table contains duplicate values in declared key (%s)", table_name,
+			    StringUtil::Join(columns, ", "));
 		}
 	}
 }
@@ -310,24 +359,6 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 		}
 		base_tables = std::move(in_scope);
 	}
-	for (auto &declared : bind_data.key_columns) {
-		bool table_found = false;
-		for (auto &base_table : base_tables) {
-			if (ScenarioDelta::LogicalName(base_table.get()) != declared.first) {
-				continue;
-			}
-			table_found = true;
-			ValidateDeclaredKey(base_table.get(), declared.second);
-			if (parent && base_catalog) {
-				// a branch of a lake-based parent keeps the parent's pin
-				ValidateDeclaredKeyPinned(context, *base_catalog, base_table.get(), parent->name,
-				                          parent->created_at);
-			}
-		}
-		if (!table_found) {
-			throw InvalidInputException("key_columns declared for unknown table '%s'", declared.first);
-		}
-	}
 	// The row identity a branch records: the parent's declared keys, plus the
 	// child's own declarations for tables the parent has not pinned yet. A
 	// branch inherits the parent's identity (its delta rows are copied
@@ -335,24 +366,40 @@ void ScenarioCreateVerb(ClientContext &context, const LifecycleBindData &bind_da
 	auto declared_keys = parent ? ScenarioRegistry::ListDeclaredKeys(context, host_catalog, parent->scenario_id)
 	                            : map<string, vector<string>>();
 	for (auto &declared : bind_data.key_columns) {
-		bool differs = false;
-		auto inherited = declared_keys.find(declared.first);
-		if (inherited != declared_keys.end()) {
-			differs = inherited->second != declared.second;
-		} else if (parent) {
-			auto parent_delta =
-			    ScenarioDelta::TryGetDeltaTable(context, host_catalog, parent->scenario_id, declared.first);
-			// a keyed delta carries the declared key as its PK; a bag delta
-			// (no PK) is keyless, which no declaration matches
-			differs = parent_delta && DeltaKeyNames(*parent_delta) != declared.second;
+		bool table_found = false;
+		for (auto &base_table : base_tables) {
+			if (ScenarioDelta::LogicalName(base_table.get()) != declared.first) {
+				continue;
+			}
+			table_found = true;
+			bool differs = false;
+			auto inherited = declared_keys.find(declared.first);
+			if (inherited != declared_keys.end()) {
+				differs = inherited->second != declared.second;
+			} else if (parent) {
+				auto parent_delta =
+				    ScenarioDelta::TryGetDeltaTable(context, host_catalog, parent->scenario_id, declared.first);
+				// a keyed delta carries the declared key as its PK; a bag delta
+				// (no PK) is keyless, which no declaration matches
+				differs = parent_delta && DeltaKeyNames(*parent_delta) != declared.second;
+			}
+			if (differs) {
+				throw InvalidInputException(
+				    "key_columns for table '%s' differ from the parent scenario's declared key - branches "
+				    "inherit the parent's row identity",
+				    declared.first);
+			}
+			ValidateDeclaredKey(context, base_table.get(), declared.second);
+			if (parent && base_catalog) {
+				// a branch of a lake-based parent keeps the parent's pin
+				ValidateDeclaredKeyPinned(context, *base_catalog, base_table.get(), parent->name,
+				                          parent->created_at);
+			}
+			declared_keys[declared.first] = declared.second;
 		}
-		if (differs) {
-			throw InvalidInputException(
-			    "key_columns for table '%s' differ from the parent scenario's declared key - branches "
-			    "inherit the parent's row identity",
-			    declared.first);
+		if (!table_found) {
+			throw InvalidInputException("key_columns declared for unknown table '%s'", declared.first);
 		}
-		declared_keys[declared.first] = declared.second;
 	}
 
 	ScenarioRegistryEntry entry;
@@ -643,7 +690,7 @@ void ScenarioRefreshExecute(ClientContext &context, TableFunctionInput &data, Da
 					continue;
 				}
 				table_found = true;
-				ValidateDeclaredKey(base_table.get(), declared.second);
+				ValidateDeclaredKey(context, base_table.get(), declared.second);
 				ValidateDeclaredKeyPinned(context, *base_source, base_table.get(), bind_data.name, entry->created_at);
 				if (ScenarioDelta::TryGetDeltaTable(context, host_catalog, entry->scenario_id, declared.first)) {
 					throw InvalidInputException("key_columns declared for table '%s', but scenario '%s' already "

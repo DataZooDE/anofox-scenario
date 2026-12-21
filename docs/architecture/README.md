@@ -111,7 +111,7 @@ Design record: [docs/design/scenario-macros.md](../design/scenario-macros.md) (i
 
 ### Test Inventory
 
-- **`test/sql/` (63 SQLLogicTest files):** cover lifecycle, DML op-transitions, constraints, DDL rejection, macros, transactions, mixed-txn host attribution, concurrency, freeze, persistence, internal guard (#55), base schema changes (#62), lazy deltas (#34), pre-images & drift (#53), FK ordering (#54), keyless bags/merges/upgrades, DuckLake integration (`DUCKLAKE_TESTS=1`), and the 6 Tier 1–4 syntax & DataZoo domain suites (`scenario_grammar_activation.test`, `scenario_ddl_syntax.test`, `scenario_diff_merge_syntax.test`, `scenario_tier3_reads.test`, `scenario_what_if.test`, `scenario_anofox_domains.test`).
+- **`test/sql/` (64 SQLLogicTest files):** cover lifecycle, DML op-transitions, constraints, DDL rejection, macros, transactions, mixed-txn host attribution, concurrency, freeze, persistence, internal guard (#55), base schema changes (#62), lazy deltas (#34), pre-images & drift (#53), FK ordering (#54), keyless bags/merges/upgrades, DuckLake integration (`DUCKLAKE_TESTS=1`), the 6 Tier 1–4 syntax & DataZoo domain suites (`scenario_grammar_activation.test`, `scenario_ddl_syntax.test`, `scenario_diff_merge_syntax.test`, `scenario_tier3_reads.test`, `scenario_what_if.test`, `scenario_anofox_domains.test`), and `scenario_exploratory_fixes.test`.
 - **`test/cpp/` (2 Catch2 suites):** `test_prepared_insert.cpp` (client-API prepared `INSERT` across transactions) and `test_internal_guard.cpp` (prepared statements & connections opened before `LOAD`).
 
 ---

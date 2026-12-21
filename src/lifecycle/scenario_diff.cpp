@@ -181,13 +181,20 @@ DiffTarget ScenarioDiff::ResolveTarget(ClientContext &context, const string &sce
 		target.keyless = true;
 	}
 	unordered_set<idx_t> pk_set(pk_columns.begin(), pk_columns.end());
-	for (auto &col : base_entry->GetColumns().Logical()) {
+	for (auto &col : base_entry->GetColumns().Physical()) {
 		target.all_columns.push_back(dc::Str(col.Name()));
-		if (target.keyless || pk_set.find(col.Logical().index) != pk_set.end()) {
+		if (target.keyless || pk_set.find(col.Physical().index) != pk_set.end()) {
 			target.pk_columns.push_back(dc::Str(col.Name()));
 		} else {
 			target.payload_columns.push_back(dc::Str(col.Name()));
 		}
+	}
+	if (!delta) {
+		// the empty changelog in the physical delta layout (_op, _ts, physical columns),
+		// typed after the base side it overlays
+		target.delta_name = "(SELECT CAST(NULL AS VARCHAR) AS _op, CAST(NULL AS TIMESTAMP) AS _ts, " +
+		                    ColumnList(target.all_columns) + " FROM " + BaseFrom(target, "__anofox_e") +
+		                    " WHERE false)";
 	}
 	return target;
 }
@@ -206,7 +213,7 @@ string ScenarioDiff::MergedRelationSQL(ClientContext &context, const string &sid
 		if (shape.keyless) {
 			return "(SELECT " + ColumnList(shape.pk_columns) + " FROM " + origin + ")";
 		}
-		return "(SELECT * FROM " + origin + ")";
+		return "(SELECT " + ColumnList(shape.all_columns) + " FROM " + origin + ")";
 	}
 	auto target = ResolveTarget(context, side, table_name);
 	if (shape.keyless) {

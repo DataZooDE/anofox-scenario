@@ -27,9 +27,9 @@ usage, backup & restore, base schema changes, performance tuning, and a fast err
    `PK`/`UNIQUE`/`NOT NULL`/`CHECK`/`FK` are not checked, and `UPDATE ... FROM`,
    `DELETE ... USING`, `MERGE INTO`, `ON CONFLICT`, `TRUNCATE`, `RETURNING`, tuple `SET`, and
    DML CTEs are refused. Use `CREATE SCENARIO` for validation and merges.
-7. **Tier 3 doesn't rewrite branched macros.** `COMPARE SCENARIOS`, `IN SCENARIO`, and
-   unattached `scenario_table` over views rewrite tables/views only. Attach the scenario and
-   call `alias.macro(...)` (or `USE SCENARIO alias`).
+7. **Tier 3 macro dispatch requires `ATTACH`.** When attached, `COMPARE SCENARIOS`,
+   `IN SCENARIO`, and `scenario_table` over views dispatch scenario-overridden macros; when
+   detached, invoking an overridden macro raises an error asking to `ATTACH SCENARIO` first.
 8. **Keep views and macros free of catalog/alias qualifiers.** A view pointing to
    `mydb.main.orders` silently reads the live base even through `opt.my_view`.
 9. **Cleanup & merge order:** `DETACH` before `DROP SCENARIO`; drop child branches before
@@ -114,8 +114,10 @@ For tamper resistance within DuckDB, load the extension and run
 | `anofox_scenario_telemetry_enabled` | `true` | Anonymous `extension_loaded` envelope only (EU PostHog cloud; see [TELEMETRY.md](../../TELEMETRY.md)). Set before `SET lock_configuration = true;`. Use env `DATAZOO_DISABLE_TELEMETRY=1` to suppress the load event itself (auto-off in CI). |
 | `datazoo_banner` | `true` | Daily interactive terminal banner. Silence with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`. |
 
-- **Multi-statement `WHAT IF` in DuckDB CLI:** DuckDB's interactive/piped CLI splits on lines
-  ending in `;` even inside parentheses. Put chained statements on one line (e.g.,
+- **Multi-statement `WHAT IF` in DuckDB CLI (safety warning):** DuckDB's interactive/piped
+  CLI splits on lines ending in `;` even inside parentheses — a line-ending `;` inside a
+  multi-line `WHAT IF` closes it early and **executes the following `DELETE` / `UPDATE` /
+  `INSERT` against the live database**. Put chained statements on one line (e.g.,
   `WHAT IF (UPDATE t ...; DELETE FROM t ...) SELECT ...`) or omit the trailing `;` before `)`.
 - **Lazy deltas:** `scenario_create` is O(1) even on a 3,000-table schema.
 - **Point lookups:** `WHERE id = 42` or `WHERE id IN (...)` skips scanning the full delta and

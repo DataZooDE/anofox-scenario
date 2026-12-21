@@ -231,12 +231,12 @@ void ScenarioCatalog::BeginWrite(ClientContext &context, const char *operation, 
 static bool SameColumns(const TableCatalogEntry &a, const TableCatalogEntry &b) {
 	auto &a_columns = a.GetColumns();
 	auto &b_columns = b.GetColumns();
-	if (a_columns.LogicalColumnCount() != b_columns.LogicalColumnCount()) {
+	if (a_columns.PhysicalColumnCount() != b_columns.PhysicalColumnCount()) {
 		return false;
 	}
-	for (idx_t col = 0; col < a_columns.LogicalColumnCount(); col++) {
-		auto &a_column = a_columns.GetColumn(LogicalIndex(col));
-		auto &b_column = b_columns.GetColumn(LogicalIndex(col));
+	for (idx_t col = 0; col < a_columns.PhysicalColumnCount(); col++) {
+		auto &a_column = a_columns.GetColumn(PhysicalIndex(col));
+		auto &b_column = b_columns.GetColumn(PhysicalIndex(col));
 		if (!StringUtil::CIEquals(dc::Str(a_column.Name()), dc::Str(b_column.Name())) ||
 		    a_column.Type() != b_column.Type()) {
 			return false;
@@ -313,7 +313,7 @@ DuckTableEntry &ScenarioCatalog::GetOrCreateWriteDelta(ClientContext &context, S
 	// key and a base PK added later both exist (the declaration wins)
 	vector<string> identity_keys;
 	for (auto key_column : key_columns) {
-		identity_keys.push_back(dc::Str(entry.base_entry.GetColumn(LogicalIndex(key_column)).Name()));
+		identity_keys.push_back(dc::Str(entry.base_entry.GetColumns().GetColumn(PhysicalIndex(key_column)).Name()));
 	}
 	// BeginWrite made the host this transaction's writer already (or, for a
 	// plan that registered this catalog itself, flagged the host transaction)

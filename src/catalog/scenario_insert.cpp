@@ -127,7 +127,7 @@ void ScenarioVerifyNotNullAndCheck(ClientContext &context, TableCatalogEntry &en
 			auto &not_null = constraint->Cast<BoundNotNullConstraint>();
 			if (dc::HasNull(chunk.data[not_null.index.index], chunk.size())) {
 				throw ConstraintException("NOT NULL constraint failed: %s.%s", dc::Str(entry.name),
-				                          dc::Str(entry.GetColumn(LogicalIndex(not_null.index.index)).Name()));
+				                          dc::Str(entry.GetColumns().GetColumn(not_null.index).Name()));
 			}
 			break;
 		}
@@ -270,7 +270,7 @@ SinkResultType PhysicalScenarioInsert::Sink(ExecutionContext &context, DataChunk
 		for (auto pk_col : gstate.pk_columns) {
 			if (dc::HasNull(chunk.data[pk_col], chunk.size())) {
 				throw ConstraintException("NOT NULL constraint failed: %s.%s (PRIMARY KEY)", dc::Str(entry.name),
-				                          dc::Str(entry.GetColumn(LogicalIndex(pk_col)).Name()));
+				                          dc::Str(entry.GetColumns().GetColumn(PhysicalIndex(pk_col)).Name()));
 			}
 			key_positions.push_back(pk_col);
 		}
@@ -314,7 +314,7 @@ SinkResultType PhysicalScenarioInsert::Sink(ExecutionContext &context, DataChunk
 			gstate.verify_chunk.Reference(chunk);
 			gstate.verify_chunk.Slice(base_verify_sel, base_verify_count);
 			try {
-				gstate.base_probe.ProbePrimaryKey(gstate.verify_chunk);
+				gstate.base_probe.ProbePrimaryKey(client, gstate.verify_chunk);
 			} catch (std::exception &ex) {
 				if (!scenario_compat::IsException(ex, ExceptionType::CONSTRAINT)) {
 					throw;

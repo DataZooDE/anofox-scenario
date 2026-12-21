@@ -524,7 +524,7 @@ DuckTableEntry &ScenarioDelta::EnsureDeltaTable(ClientContext &context, Catalog 
 	info->on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
 	info->columns.AddColumn(ColumnDefinition("_op", LogicalType::VARCHAR));
 	info->columns.AddColumn(ColumnDefinition("_ts", LogicalType::TIMESTAMP));
-	for (auto &col : base_entry.GetColumns().Logical()) {
+	for (auto &col : base_entry.GetColumns().Physical()) {
 		info->columns.AddColumn(ColumnDefinition(col.Name(), col.Type()));
 	}
 	info->constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(OP_COL)));
@@ -539,7 +539,7 @@ DuckTableEntry &ScenarioDelta::EnsureDeltaTable(ClientContext &context, Catalog 
 		pk_names = *identity_keys;
 	} else {
 		for (auto col_id : GetPKColumns(base_entry)) {
-			pk_names.push_back(dc::Str(base_entry.GetColumn(LogicalIndex(col_id)).Name()));
+			pk_names.push_back(dc::Str(base_entry.GetColumns().GetColumn(PhysicalIndex(col_id)).Name()));
 		}
 	}
 	bool keyless = pk_names.empty();
@@ -557,7 +557,7 @@ DuckTableEntry &ScenarioDelta::EnsureDeltaTable(ClientContext &context, Catalog 
 		info->columns.AddColumn(
 		    ColumnDefinition(dc::Ident(NewCountColumnName(base_entry.GetColumns())), LogicalType::BIGINT));
 		info->constraints.push_back(
-		    make_uniq<NotNullConstraint>(LogicalIndex(PAYLOAD_START + base_entry.GetColumns().LogicalColumnCount())));
+		    make_uniq<NotNullConstraint>(LogicalIndex(PAYLOAD_START + base_entry.GetColumns().PhysicalColumnCount())));
 	} else {
 		// Secondary UNIQUE constraints are mirrored so scenario-written rows
 		// are unique among themselves too (the base side is probed separately
@@ -602,7 +602,7 @@ DuckTableEntry &ScenarioDelta::EnsurePreTable(ClientContext &context, Catalog &h
 	dc::SetQualifiedName(*info, dc::Str(host_catalog.GetName()), ScenarioRegistry::SCHEMA_NAME,
 	                     PreTableName(scenario_id, logical_name));
 	info->on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
-	for (auto &col : base_entry.GetColumns().Logical()) {
+	for (auto &col : base_entry.GetColumns().Physical()) {
 		info->columns.AddColumn(ColumnDefinition(col.Name(), col.Type()));
 	}
 	info->constraints.push_back(dc::MakeUniqueConstraint(vector<string>(identity_keys), true));
@@ -623,11 +623,11 @@ vector<idx_t> ScenarioDelta::GetPKColumns(const TableCatalogEntry &base_entry) {
 	auto &unique = pk->Cast<UniqueConstraint>();
 	auto &columns = base_entry.GetColumns();
 	if (unique.HasIndex()) {
-		result.push_back(unique.GetIndex().index);
+		result.push_back(columns.GetColumn(unique.GetIndex()).Physical().index);
 		return result;
 	}
 	for (auto &name : unique.GetColumnNames()) {
-		result.push_back(columns.GetColumn(name).Logical().index);
+		result.push_back(columns.GetColumn(name).Physical().index);
 	}
 	return result;
 }
@@ -635,12 +635,7 @@ vector<idx_t> ScenarioDelta::GetPKColumns(const TableCatalogEntry &base_entry) {
 vector<idx_t> ScenarioDelta::GetKeyColumns(ClientContext &context, Catalog &host_catalog, int64_t scenario_id,
                                            const string &logical_name, TableCatalogEntry &base_entry) {
 	// Identity resolution (#34). Once a delta exists its shape is the
-	// identity: its PRIMARY KEY (by position), or none for a bag delta. It
-	// was created from the order below, so the two only disagree after a
-	// race (a scenario_refresh declaration committing next to a concurrent
-	// first write) or a base schema change, and readers must follow the rows
-	// that are actually there. Without a delta: (1) a key declared in
-	// scenario_tables, (2) the base PK, (3) none: keyless, a bag delta.
+	// identity: its PRIMARY KEY (by physical position), or none for a bag delta.
 	auto delta = TryGetDeltaTable(context, host_catalog, scenario_id, logical_name);
 	if (delta) {
 		auto delta_pk = GetPKColumns(*delta);
@@ -664,7 +659,14 @@ vector<idx_t> ScenarioDelta::GetKeyColumns(ClientContext &context, Catalog &host
 				    "the key with scenario_refresh(<scenario>, key_columns := MAP {'%s': [...]})",
 				    logical_name, name, logical_name);
 			}
-			result.push_back(columns.GetColumn(dc::Ident(name)).Logical().index);
+			auto &col = columns.GetColumn(dc::Ident(name));
+			if (col.Generated()) {
+				throw InvalidInputException(
+				    "Scenario table '%s': declared key column '%s' is a generated column and cannot be used in "
+				    "key_columns",
+				    logical_name, name);
+			}
+			result.push_back(col.Physical().index);
 		}
 		return result;
 	}

@@ -21,6 +21,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/update_state.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 namespace duckdb {
@@ -46,7 +47,7 @@ optional_ptr<DuckTableEntry> InternalTable(ClientContext &context, Catalog &host
 
 //! Payload columns of an internal table: [first, first + count)
 void PayloadRange(const TableCatalogEntry &internal, bool is_delta, idx_t &first, idx_t &count) {
-	auto total = internal.GetColumns().LogicalColumnCount();
+	auto total = internal.GetColumns().PhysicalColumnCount();
 	if (!is_delta) {
 		first = 0;
 		count = total;
@@ -91,9 +92,9 @@ Value AddedColumnValue(ClientContext &context, const ColumnDefinition &column) {
 		auto expression = column.DefaultValue().Copy();
 		auto binder = Binder::CreateBinder(context);
 		ConstantBinder constant_binder(*binder, context, "DEFAULT value");
-		auto type = column.Type();
-		auto bound = constant_binder.Bind(expression, &type);
-		if (bound->IsVolatile()) {
+		constant_binder.target_type = column.Type();
+		auto bound = constant_binder.Bind(expression);
+		if (!bound || !bound->IsFoldable() || bound->IsVolatile()) {
 			return null_value;
 		}
 		Value result;
@@ -125,20 +126,20 @@ ColumnDefinition InternalAddedColumn(ClientContext &context, const ColumnDefinit
 
 string QuotedColumnNames(const ColumnList &columns, idx_t first) {
 	string result;
-	for (idx_t i = first; i < columns.LogicalColumnCount(); i++) {
-		result += (result.empty() ? "'" : ", '") + dc::Str(columns.GetColumn(LogicalIndex(i)).Name()) + "'";
+	for (idx_t i = first; i < columns.PhysicalColumnCount(); i++) {
+		result += (result.empty() ? "'" : ", '") + dc::Str(columns.GetColumn(PhysicalIndex(i)).Name()) + "'";
 	}
 	return result;
 }
 
 //! Widen a keyed delta, a pre-image table or a mat copy in place:
-//! ALTER TABLE ... ADD COLUMN per missing column (rows keep their row ids)
+//! ALTER TABLE ... ADD COLUMN per missing physical column (rows keep their row ids)
 DuckTableEntry &WidenByAlter(ClientContext &context, Catalog &host_catalog, DuckTableEntry &internal,
                              idx_t payload_count, const ColumnList &reference) {
 	auto table_name = dc::Str(internal.name);
-	for (idx_t i = payload_count; i < reference.LogicalColumnCount(); i++) {
+	for (idx_t i = payload_count; i < reference.PhysicalColumnCount(); i++) {
 		Value value;
-		auto column = InternalAddedColumn(context, reference.GetColumn(LogicalIndex(i)), value);
+		auto column = InternalAddedColumn(context, reference.GetColumn(PhysicalIndex(i)), value);
 		auto info = scenario_compat::MakeAddColumnInfo(dc::Str(host_catalog.GetName()), ScenarioRegistry::SCHEMA_NAME,
 		                                               table_name, std::move(column));
 		host_catalog.Alter(context, *info);
@@ -181,9 +182,9 @@ DuckTableEntry &WidenBagDelta(ClientContext &context, Catalog &host_catalog, Duc
 		}
 	}
 	vector<Value> added_values;
-	for (idx_t i = payload_count; i < reference.LogicalColumnCount(); i++) {
+	for (idx_t i = payload_count; i < reference.PhysicalColumnCount(); i++) {
 		Value value;
-		auto column = InternalAddedColumn(context, reference.GetColumn(LogicalIndex(i)), value);
+		auto column = InternalAddedColumn(context, reference.GetColumn(PhysicalIndex(i)), value);
 		payload.AddColumn(ColumnDefinition(column.Name(), column.Type()));
 		info->columns.AddColumn(std::move(column));
 		added_values.push_back(std::move(value));
@@ -281,14 +282,14 @@ ScenarioDelta::Shape ScenarioDelta::CompareShape(const TableCatalogEntry &intern
                                                  const ColumnList &reference, string &detail) {
 	idx_t first, count;
 	PayloadRange(internal, is_delta, first, count);
-	auto reference_count = reference.LogicalColumnCount();
+	auto reference_count = reference.PhysicalColumnCount();
 	for (idx_t i = 0; i < count; i++) {
-		auto &column = internal.GetColumn(LogicalIndex(first + i));
+		auto &column = internal.GetColumns().GetColumn(PhysicalIndex(first + i));
 		if (i >= reference_count) {
 			detail = "column '" + dc::Str(column.Name()) + "' was dropped";
 			return Shape::MISMATCH;
 		}
-		auto &reference_column = reference.GetColumn(LogicalIndex(i));
+		auto &reference_column = reference.GetColumn(PhysicalIndex(i));
 		if (!StringUtil::CIEquals(dc::Str(column.Name()), dc::Str(reference_column.Name()))) {
 			detail = "column '" + dc::Str(column.Name()) + "' was dropped or renamed";
 			return Shape::MISMATCH;
@@ -346,7 +347,7 @@ void ScenarioDelta::SyncTableShape(ClientContext &context, Catalog &host_catalog
 			// there) stays the scenario's own schema
 			string detail;
 			if (CompareShape(*mat, false, base->GetColumns(), detail) == Shape::NARROW) {
-				mat = &WidenByAlter(context, host_catalog, *mat, mat->GetColumns().LogicalColumnCount(),
+				mat = &WidenByAlter(context, host_catalog, *mat, mat->GetColumns().PhysicalColumnCount(),
 				                    base->GetColumns());
 			}
 		}
@@ -465,7 +466,46 @@ void ScenarioDelta::DropInternalTable(ClientContext &context, Catalog &host_cata
 
 namespace {
 
-enum class BaseChange : uint8_t { ADD_COLUMN, RESHAPE };
+//! Backfill an internal table's newly added column with a constant value
+//! after DuckDB's 3-step ADD COLUMN ... DEFAULT <expr> rewrite finishes step 3.
+void BackfillInternalColumn(ClientContext &context, DuckTableEntry &table, const string &col_name, const Value &value) {
+	if (!table.ColumnExists(dc::Ident(col_name))) {
+		return;
+	}
+	vector<row_t> row_ids;
+	ScenarioDelta::ScanTableRows(context, table, {StorageIndex(COLUMN_IDENTIFIER_ROW_ID)}, {LogicalType::ROW_TYPE},
+	                             [&](DataChunk &chunk, idx_t row) {
+		                             row_ids.push_back(chunk.GetValue(0, row).GetValue<row_t>());
+		                             return true;
+	                             });
+	if (row_ids.empty()) {
+		return;
+	}
+	auto &col_def = table.GetColumn(dc::Ident(col_name));
+	auto col_phys = col_def.Physical();
+	auto col_type = col_def.Type();
+	auto &data_table = table.GetStorage();
+	auto binder = Binder::CreateBinder(context);
+	auto bound_constraints = binder->BindConstraints(table);
+	auto update_state = data_table.InitializeUpdate(table, context, bound_constraints);
+	vector<PhysicalIndex> column_ids {col_phys};
+	DataChunk update_chunk;
+	update_chunk.Initialize(Allocator::Get(context), {col_type});
+	for (idx_t offset = 0; offset < row_ids.size(); offset += STANDARD_VECTOR_SIZE) {
+		auto batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, row_ids.size() - offset);
+		Vector row_id_vec(LogicalType::ROW_TYPE, batch);
+		update_chunk.Reset();
+		for (idx_t i = 0; i < batch; i++) {
+			row_id_vec.SetValue(i, Value::BIGINT(row_ids[offset + i]));
+			update_chunk.data[0].SetValue(i, value);
+		}
+		dc::SetVectorSize(row_id_vec, batch);
+		update_chunk.SetChildCardinality(batch);
+		scenario_compat::TableUpdate(data_table, *update_state, context, table, row_id_vec, column_ids, update_chunk);
+	}
+}
+
+enum class BaseChange : uint8_t { ADD_COLUMN, RESHAPE, BACKFILL_DEFAULT };
 
 //! Wraps a PhysicalAlter / PhysicalDrop of a host table: runs the original
 //! operator and keeps the scenarios' internal tables in step, in the same
@@ -474,11 +514,12 @@ enum class BaseChange : uint8_t { ADD_COLUMN, RESHAPE };
 class PhysicalScenarioBaseChange : public PhysicalOperator {
 public:
 	PhysicalScenarioBaseChange(PhysicalPlan &physical_plan, PhysicalOperator &inner_p, BaseChange change_p,
-	                           string catalog_p, string schema_p, string table_p, string action_p)
+	                           string catalog_p, string schema_p, string table_p, string action_p,
+	                           string backfill_col_p = string())
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, inner_p.types,
-		                   inner_p.estimated_cardinality),
+	                       inner_p.estimated_cardinality),
 	      inner(inner_p), change(change_p), catalog_name(std::move(catalog_p)), schema_name(std::move(schema_p)),
-	      table_name(std::move(table_p)), action(std::move(action_p)) {
+	      table_name(std::move(table_p)), action(std::move(action_p)), backfill_column(std::move(backfill_col_p)) {
 	}
 
 	PhysicalOperator &inner;
@@ -488,6 +529,9 @@ public:
 	string table_name;
 	//! For messages: "drop a column of", "rename", ...
 	string action;
+	//! Column to backfill when ADD COLUMN carried a DEFAULT NULL placeholder
+	//! from TransformAndMaterializeAlter, or targeted by BACKFILL_DEFAULT
+	string backfill_column;
 
 	bool IsSource() const override {
 		return true;
@@ -546,6 +590,30 @@ protected:
 			}
 		}
 		auto result = inner.GetData(context, chunk, input);
+		if (change == BaseChange::BACKFILL_DEFAULT) {
+			auto refreshed = HostBaseTable(client, host_catalog, logical_name);
+			if (refreshed && refreshed->ColumnExists(dc::Ident(backfill_column))) {
+				Value val = AddedColumnValue(client, refreshed->GetColumn(dc::Ident(backfill_column)));
+				if (!val.IsNull()) {
+					auto &meta = MetaTransaction::Get(client);
+					meta.ModifyDatabase(host_catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
+					for (auto &scenario : scenarios) {
+						auto scenario_id = scenario.first.scenario_id;
+						if (auto mat = ScenarioDelta::TryGetMatTable(client, host_catalog, scenario_id, logical_name)) {
+							BackfillInternalColumn(client, *mat, backfill_column, val);
+						}
+						if (auto delta =
+						        ScenarioDelta::TryGetDeltaTable(client, host_catalog, scenario_id, logical_name)) {
+							BackfillInternalColumn(client, *delta, backfill_column, val);
+						}
+						if (auto pre = ScenarioDelta::TryGetPreTable(client, host_catalog, scenario_id, logical_name)) {
+							BackfillInternalColumn(client, *pre, backfill_column, val);
+						}
+					}
+				}
+			}
+			return result;
+		}
 		auto &meta = MetaTransaction::Get(client);
 		meta.ModifyDatabase(host_catalog.GetAttached(),
 		                    DatabaseModificationType::ALTER_TABLE | DatabaseModificationType::DROP_CATALOG_ENTRY |
@@ -566,6 +634,14 @@ protected:
 			                                 ScenarioDelta::DeltaTableName(scenario_id, logical_name));
 			ScenarioDelta::DropInternalTable(client, host_catalog,
 			                                 ScenarioDelta::PreTableName(scenario_id, logical_name));
+		}
+		if (change == BaseChange::ADD_COLUMN && !backfill_column.empty()) {
+			auto &pending = ScenarioClientState::Get(client).pending_added_default;
+			pending.stage = ScenarioClientState::PendingAddedDefault::Stage::EXPECT_UPDATE;
+			pending.catalog = catalog_name;
+			pending.schema = schema_name;
+			pending.table = table_name;
+			pending.column = backfill_column;
 		}
 		return result;
 	}
@@ -598,8 +674,39 @@ void ScenarioBaseSchemaChange::WrapPlan(ClientContext &context, PreparedStatemen
 	}
 	auto &plan = *prepared.physical_plan;
 	auto &root = plan.Root();
+	auto &pending = ScenarioClientState::Get(context).pending_added_default;
+	using Stage = ScenarioClientState::PendingAddedDefault::Stage;
+	if (pending.stage == Stage::EXPECT_UPDATE) {
+		if (prepared.statement_type == StatementType::UPDATE_STATEMENT) {
+			pending.stage = Stage::EXPECT_SET_DEFAULT;
+			return;
+		}
+		pending.stage = Stage::NONE;
+	} else if (pending.stage == Stage::EXPECT_SET_DEFAULT) {
+		if (root.type == PhysicalOperatorType::ALTER) {
+			auto &info = *root.Cast<PhysicalAlter>().info;
+			if (info.type == AlterType::ALTER_TABLE &&
+			    info.Cast<AlterTableInfo>().alter_table_type == AlterTableType::SET_DEFAULT) {
+				auto target = dc::CreateTarget(info);
+				auto col = scenario_compat::SetDefaultColumnName(info.Cast<SetDefaultInfo>());
+				if (StringUtil::CIEquals(target[0], pending.catalog) &&
+				    StringUtil::CIEquals(target[1], pending.schema) &&
+				    StringUtil::CIEquals(target[2], pending.table) &&
+				    StringUtil::CIEquals(col, pending.column)) {
+					pending.stage = Stage::NONE;
+					auto &wrapper = plan.Make<PhysicalScenarioBaseChange>(
+					    root, BaseChange::BACKFILL_DEFAULT, target[0], target[1], target[2], "backfill default of",
+					    col);
+					plan.SetRoot(wrapper);
+					return;
+				}
+			}
+		}
+		pending.stage = Stage::NONE;
+	}
 	BaseChange change;
 	string action;
+	string backfill_column;
 	std::array<string, 3> target;
 	if (root.type == PhysicalOperatorType::ALTER) {
 		auto &info = *root.Cast<PhysicalAlter>().info;
@@ -610,6 +717,12 @@ void ScenarioBaseSchemaChange::WrapPlan(ClientContext &context, PreparedStatemen
 		if (alter_type == AlterTableType::ADD_COLUMN) {
 			change = BaseChange::ADD_COLUMN;
 			action = "add a column to";
+			auto &add_info = info.Cast<AddColumnInfo>();
+			if (add_info.new_column.HasDefaultValue() &&
+			    add_info.new_column.DefaultValue().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    StringUtil::CIEquals(add_info.new_column.DefaultValue().ToString(), "NULL")) {
+				backfill_column = dc::Str(add_info.new_column.Name());
+			}
 		} else {
 			auto reshape = ReshapeAction(alter_type);
 			if (!reshape) {
@@ -633,7 +746,8 @@ void ScenarioBaseSchemaChange::WrapPlan(ClientContext &context, PreparedStatemen
 	if (target[0].empty() || StringUtil::CIEquals(target[1], ScenarioRegistry::SCHEMA_NAME)) {
 		return; // unresolved (IF EXISTS of a missing table), or the internal schema itself
 	}
-	auto &wrapper = plan.Make<PhysicalScenarioBaseChange>(root, change, target[0], target[1], target[2], action);
+	auto &wrapper = plan.Make<PhysicalScenarioBaseChange>(root, change, target[0], target[1], target[2], action,
+	                                                      backfill_column);
 	plan.SetRoot(wrapper);
 }
 

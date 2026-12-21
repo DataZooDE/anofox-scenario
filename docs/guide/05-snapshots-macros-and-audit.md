@@ -175,12 +175,15 @@ SELECT src, tgt FROM run_v1.mapping.codes ORDER BY src;
 
 - **Write unqualified table names inside scenario macros** (e.g., `FROM codes`, not
   `FROM v2.codes`) when targeting `main`, or schema-qualified (`FROM mapping.codes`) inside a
-  dedicated schema for `SNAPSHOT ... SCHEMA`. Never hard-code the scenario alias.
+  dedicated schema for `SNAPSHOT ... SCHEMA`. When authoring sibling helper macros in a
+  non-`main` schema, run `USE sc.<schema>` or schema-qualify the helper call after merging.
+  Never hard-code the scenario alias.
 - **Closed snapshots:** a materialized scenario does not fall through to the live host. A macro
   inside `map_v1_pinned` referencing a table or user macro outside `mapping` fails cleanly
   with "does not exist" instead of silently reading live data.
-- **Tier 3 reminder:** `COMPARE SCENARIOS` and `IN SCENARIO` rewrite table/view names only —
-  call branched macros via `alias.macro(...)` or `USE SCENARIO alias`.
+- **Tier 3 reminder:** `COMPARE SCENARIOS`, `IN SCENARIO`, and `scenario_table` over views
+  dispatch scenario-overridden macros when the scenario is attached, and raise an error if
+  detached.
 - **Audit after merge:** even after merging, `DIFF SCENARIO map_v2 MACROS` still lists what
   `map_v2` changed.
 

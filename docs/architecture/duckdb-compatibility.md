@@ -30,7 +30,9 @@ scattered through call sites:
      `ForEachSetChildMutable`, `CteQueryMutable`, `ColumnNamesMutable`, `SubqueryMutable`,
      `DmlNodeMutable`, `HasDmlCteMap`, `InsertColumnsStr`, `InsertIsByName`,
      `UpdateColumnsStr`, `RefTarget`, `SetRefQualifier`, `SetBaseTableTarget`,
-     `MakeBaseTableRef`, `CopyTableRefProperties`, `ResolveActiveSchema`.
+     `MakeBaseTableRef`, `CopyTableRefProperties`, `ResolveActiveSchema`,
+     `ResolveActiveCatalog`, `HasGeneratedExpression`, `StarRelationName`,
+     `SetStarRelationName`, `SetDefaultColumnName`.
 
 ---
 

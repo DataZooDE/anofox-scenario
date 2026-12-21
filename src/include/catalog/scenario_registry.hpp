@@ -169,6 +169,23 @@ public:
 	//! Bumped by every macro write of this connection
 	atomic<idx_t> macro_generation {0};
 
+	//! Tracks DuckDB's 3-step TransformAndMaterializeAlter rewrite for
+	//! `ALTER TABLE ... ADD COLUMN col <type> DEFAULT <non-literal-expr>`:
+	//! 1) ADD COLUMN ... DEFAULT NULL, 2) UPDATE, 3) ALTER ... SET DEFAULT <expr>.
+	struct PendingAddedDefault {
+		enum class Stage : uint8_t { NONE, EXPECT_UPDATE, EXPECT_SET_DEFAULT };
+		Stage stage = Stage::NONE;
+		string catalog;
+		string schema;
+		string table;
+		string column;
+	};
+	PendingAddedDefault pending_added_default;
+
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
+		pending_added_default.stage = PendingAddedDefault::Stage::NONE;
+	}
+
 	//! Write attribution (#31): a scenario writes only the HOST database (its
 	//! sinks register it at execution, ScenarioCatalog::MarkHostWrite), so a
 	//! DML statement must not register the scenario catalog as a modified

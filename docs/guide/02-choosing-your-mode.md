@@ -91,6 +91,9 @@ DIFF SCENARIO cm_keyed ON cm_prices;
 - full 3-way drift detection via pre-images on merge-back, and
 - key-indexed O(log delta) single-row lookups and updates.
 
+*(Note: `INSERT ... ON CONFLICT (cols)` still requires a base `PRIMARY KEY` or `UNIQUE`
+constraint — on `WITH KEYS` tables without one, use `MERGE INTO` instead.)*
+
 > **Under the hood:** See [Storage & Read Path — Keyless Bag Changelog](../architecture/storage-and-read-path.md#keyless-tables-bag-changelog)
 > and [Merge-Back & Drift](../architecture/merge-back-and-drift.md) for how multiplicity
 > counting and pre-images differ between keyed and keyless deltas.
@@ -103,9 +106,9 @@ DIFF SCENARIO cm_keyed ON cm_prices;
 |---|---|---|---|
 | `ATTACH SCENARIO s [AS alias] [READ ONLY]` + `alias.table` | Yes (unless `READ ONLY`) | Yes (`alias.my_macro(...)`) | Multi-step DML, joins across two attached scenarios, macro dry runs, `anofox_forecast` |
 | `USE SCENARIO alias` *(or `USE alias`)* | Yes (unless `READ ONLY`) | Yes (`my_macro(...)`) | Interactive exploration when you don't want to prefix every table; host-catalog unwrapping keeps `SHOW SCENARIOS`, `DIFF SCENARIO`, `MERGE SCENARIO`, and `scenario_*()` working! |
-| `FROM tbl AT (SCENARIO => 's')` | Read-only | No (base macros only if unattached) | Ad-hoc reads & side-by-side joins without `ATTACH` (automatically takes the attached fast path when `s` is already attached!) |
-| `COMPARE SCENARIOS (a, b) AS (...)` | Read-only | **No** (rewrites tables/views only) | Multi-variant KPI tables, `PIVOT`, chart inputs |
-| `IN SCENARIO s SELECT ...` | Read-only | **No** (rewrites tables/views only) | Single-scenario read-only queries without prefixing tables |
+| `FROM tbl AT (SCENARIO => 's')` | Read-only | Only if attached (errors if detached & overridden) | Ad-hoc reads & side-by-side joins without `ATTACH` (automatically takes the attached fast path when `s` is already attached!) |
+| `COMPARE SCENARIOS (a, b) AS (...)` | Read-only | Only if attached (errors if detached & overridden) | Multi-variant KPI tables, `PIVOT`, chart inputs |
+| `IN SCENARIO s SELECT ...` | Read-only | Only if attached (errors if detached & overridden) | Single-scenario read-only queries without prefixing tables |
 
 *Note on `USE SCENARIO`:* Run `USE memory;` (or `USE <db_stem>;`) when you want unqualified table
 names to resolve back to the base tables.

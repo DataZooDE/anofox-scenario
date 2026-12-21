@@ -329,11 +329,12 @@ test/sql/
   scenario_tier3_reads.test       # Tier 3: AT (SCENARIO => ...), COMPARE SCENARIOS, IN SCENARIO, portable funcs
   scenario_what_if.test           # Tier 4: inline WHAT IF / COMPARE, CTE lowering, NULL safety, unsupported DML
   scenario_anofox_domains.test    # DataZoo/Anofox end-to-end domain tests (S&OP, production, supplier, twin)
+  scenario_exploratory_fixes.test # regression suite for PR #76 & exploratory persona fixes
   # plus additional suites: anofox_scenario_load, attach_copy, attach_keyless_dml,
   # attach_merge, attach_multischema, attach_returning, attach_views, feedback,
   # scenario_cross_base, scenario_declared_keys, scenario_ducklake_base,
   # scenario_ducklake_timezone, scenario_function_docs, scenario_merge_back,
-  # scenario_merge_materialized, scenario_readonly_host, scenario_refresh (63 SQL total)
+  # scenario_merge_materialized, scenario_readonly_host, scenario_refresh (64 SQL total)
 test/cpp/                         # Catch tests linked into unittest (see test/README.md)
   test_prepared_insert.cpp        # client-API prepared INSERT across transactions (#22)
   test_internal_guard.cpp         # internal-schema guard on client-API prepared statements; connections open before LOAD (#55)

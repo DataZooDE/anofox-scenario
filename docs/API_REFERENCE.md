@@ -99,10 +99,11 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
     `MERGE` matched update writes `D(old) + I(new)` per copy, a matched delete `D(old)`, and
     `WHEN NOT MATCHED [BY SOURCE]` works as usual.
   - `INSERT ... ON CONFLICT (cols) DO NOTHING / DO UPDATE` and `INSERT OR REPLACE` need a
-    `UNIQUE` constraint on the conflict target. Conflicts are checked against the merged state:
-    base rows the scenario deleted or changed don't conflict, scenario rows do, and NULLs never
-    do. Without a `UNIQUE` constraint to target you get DuckDB's own binder error (`There are
-    no UNIQUE/PRIMARY KEY constraints ...`).
+    base `PRIMARY KEY` or `UNIQUE` constraint on the conflict target (for tables using only
+    `WITH KEYS` / `key_columns :=`, use `MERGE INTO` instead). Conflicts are checked against
+    the merged state: base rows the scenario deleted or changed don't conflict, scenario rows
+    do, and NULLs never do. Without a `UNIQUE` constraint to target you get DuckDB's own binder
+    error (`There are no UNIQUE/PRIMARY KEY constraints ...`).
   - One difference from a plain table: if several source rows match the *same* target copy
     and would *update* it, the statement fails with `modified the same row twice` (full text:
     `Scenario <VERB> modified the same row twice within one statement - this is not supported (v1)`;
@@ -165,8 +166,9 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
   the base keeps its macros until `scenario_merge`.
   - *Resolution:* `alias.m(...)` (or `m(...)` after `USE alias`) finds the scenario's own
     definition first; a macro the scenario dropped is not found; any other macro falls through
-    to the base's macro of the same schema and name. Built-in functions are never shadowed.
-    Materialized scenarios copy the base's macros at creation and do not fall through, so later
+    to the base's macro of the same schema and name. Built-in functions in `system` are not
+    mirrored, so they are only shadowed if a scenario explicitly defines a macro of the same
+    name. Materialized scenarios copy the base's macros at creation and do not fall through, so later
     base changes do not reach them (materialized scenarios created before macros were supported
     resolve no base macros).
   - *Binding:* a macro resolved through a scenario reads the scenario. Unqualified table and
@@ -174,7 +176,9 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
     scenario resolves, are bound to the scenario; qualified names, CTEs, files and built-ins are
     left alone. So `alias.mapped_orders()` runs the scenario's mapping macros over the
     scenario's rows - the dry run. The stored definition is not rewritten: after the merge the
-    macro reads the base's tables. Write mapping macros with unqualified table names.
+    macro reads the base's tables. Write mapping macros with unqualified table names. In
+    non-`main` schemas, author sibling helper calls via `USE sc.<schema>` or qualify them
+    after merging (see [05 Snapshots, Macros & Audit](guide/05-snapshots-macros-and-audit.md#3-branching-sql-macros--schema-scoped-run-pinning)).
   - *Diff and merge:* `scenario_diff_macros` lists macro changes; `scenario_merge_preview`
     lists one row per changed macro (`table_name` NULL, `key` the macro name, `action`
     `create macro` / `replace macro` / `drop macro`, `table macro` for table macros);
@@ -201,8 +205,8 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
 - **Base schema changes of tables a scenario changed** (#62):
   - `ALTER TABLE t ADD COLUMN` on the base works whether the scenarios are attached or not, and
     reaches every scenario over the host: delta and materialized ones, branches, keyed and
-    keyless tables. The same statement adds the column to the scenarios' stored changes
-    (deltas, pre-images, materialized copies). Rows a scenario changed before show the value
+    keyless tables. The same statement widens both delta tables (plus pre-images) and
+    materialized copies. Rows a scenario changed before show the value
     the base rows got: the column's `DEFAULT`, NULL without one, and also NULL for a volatile
     default (`nextval(...)`, `random()`, `uuid()`), whose per-row values cannot be repeated.
     A materialized copy gets the column filled the same way; later base *data* changes still do
@@ -211,10 +215,10 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
     it (drift detection compares it like any other column).
   - `DROP COLUMN`, `RENAME COLUMN`, a column type change (also of a struct field),
     `RENAME TO` and `DROP TABLE` on the base fail while any scenario over the host has unmerged
-    changes to the table: `Cannot drop a column of table 't': scenario 's' has unmerged changes
-    to it, ...`. Merge (`scenario_merge`) or drop the scenario first. Scenarios without changes
-    to the table do not block; materialized copies keep their old columns. Other `ALTER`s
-    (defaults, `NOT NULL`, comments) are unaffected.
+    delta changes to the table: `Cannot drop a column of table 't': scenario 's' has unmerged changes
+    to it, ...`. Merge (`scenario_merge`) or drop the scenario first. Scenarios without unmerged
+    delta changes to the table do not block; untouched materialized copies keep their pre-drop
+    columns. Other `ALTER`s (defaults, `NOT NULL`, comments) are unaffected.
   - A change made without the extension loaded (plain DuckDB, another process) is caught when a
     scenario next uses the table: `Scenario 's' cannot use table 't' ...`. A gained column is
     added at the next `ATTACH` of the scenario (autocommit, writable, no other transaction
@@ -240,7 +244,7 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
 
 (See also [User Guide: Macros](guide/05-snapshots-macros-and-audit.md#3-branching-sql-macros--schema-scoped-run-pinning) and [Architecture: Schema Evolution & Macros](architecture/schema-evolution-and-macros.md).)
 
-**Scenario naming rules:** names must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 63 characters.
+**Scenario naming rules:** names must match `[A-Za-z_][A-Za-z0-9_]*`, be at most 63 characters, and cannot be `'main'` (case-insensitive; `Scenario name 'main' is reserved for the base database`).
 
 **Remaining limitations** (clean errors; everything else from the v1 list has shipped)
 
@@ -253,7 +257,7 @@ CALL scenario_drop('optimistic');                    -- refuses while attached o
 | Non-DuckDB / DuckLake `RETURNING` limits | keyed `DELETE ... RETURNING` and any `MERGE INTO ... RETURNING` on non-DuckDB bases are not supported (`SELECT` affected rows beforehand) |
 | `INSERT ... DEFAULT VALUES` (source-less `INSERT`) | rejected on persistent scenario tables (`INSERT without a source is not supported for scenario tables`) |
 | `WHAT IF` / `scenario_what_if` constraints | pure algebraic CTE rewrite does **not** enforce table constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `FOREIGN KEY`); use `CREATE SCENARIO` to validate constraints |
-| Tier 3 macro dispatch | `COMPARE SCENARIOS`, `IN SCENARIO`, and unattached `scenario_table` over views rewrite table/view references only and do **not** dispatch scenario-branched macros; attach and qualify `alias.macro(...)` or `USE SCENARIO alias` instead |
+| Tier 3 macro dispatch | When the scenario is attached, Tier 3 (`COMPARE SCENARIOS`, `IN SCENARIO`, `scenario_table` over views) dispatches scenario-overridden macros via the attached catalog. When detached, invoking a scenario-overridden macro fails with `Scenario '…' overrides macro '…', which requires the scenario to be attached for Tier 3 evaluation` |
 | Base schema changes other than `ADD COLUMN` (drop/rename/retype a column, rename/drop the table) of a table a scenario has unmerged changes to | refused at the `ALTER` / `DROP`: merge or drop the scenario first. `CREATE OR REPLACE TABLE` and `DROP SCHEMA ... CASCADE` are not intercepted: a replaced table with other columns fails the scenario's next use of it with `cannot use table`, a dropped one fails `scenario_merge` with `base table '…' no longer exists` |
 | Keyless scenarios written before v0.4.1: keyless `UPDATE`/`DELETE` needs the delta upgraded first, which happens on a plain `ATTACH` (autocommit or a transaction already writing the host, not `READ_ONLY`, no other transaction active on the host). Otherwise ATTACH succeeds, reads are correct, and the DML error asks to re-`ATTACH` | reads and `INSERT` are unaffected |
 
@@ -345,13 +349,19 @@ DROP SCENARIO IF EXISTS opt;
 - **`COMPARE SCENARIOS (<s1>, <s2>, ...) AS (<select>)`** (backed by `scenario_compare`):
   clones `<select>` per scenario, rewrites non-CTE base table references (preserving CTE scope,
   joins, subqueries, active non-`main` schema, and qualified column names), and combines the
-  results via `UNION ALL` with a leading `scenario VARCHAR` tag column. Composable with
-  `PIVOT`, CTEs, `ORDER BY`, and `anofox_plot`.
+  results via `UNION ALL` with a leading `scenario VARCHAR` tag column. Avoid naming an inner
+  query column `scenario` (or alias it) to prevent a duplicate column name when composing with
+  `PIVOT` or `ORDER BY`. Composable with `PIVOT`, CTEs, `ORDER BY`, and `anofox_plot`. Note:
+  dynamic `PIVOT` without explicit `IN (...)` values is parsed as a multi-statement by DuckDB
+  and must wrap the outer `COMPARE SCENARIOS` / `IN SCENARIO` / `WHAT IF` query rather than
+  sitting inside it (or use explicit `IN (...)`).
 - **`IN SCENARIO <name> (<select>)`** / **`IN SCENARIO <name> <select>`** (backed by
   `scenario_eval`): evaluates `<select>` against `<name>` without `ATTACH` (and without adding
   a `scenario` column).
-- **Macro caveat:** Tier 3 rewrites table/view references only — it does **not** dispatch
-  scenario-branched macros. Attach the scenario and call `alias.macro(...)` (or `USE SCENARIO alias`).
+- **Macro dispatch:** when the scenario is attached, Tier 3 rewrites calls to
+  scenario-overridden macros through the attached scenario catalog. When detached, invoking a
+  scenario-overridden macro fails with `Scenario '…' overrides macro '…', which requires the
+  scenario to be attached for Tier 3 evaluation. Run ATTACH SCENARIO …; first`.
 
 ### Tier 4 — Ephemeral Inline `WHAT IF`
 
@@ -364,7 +374,12 @@ algebraic CTEs in `bind_replace` (trailing/repeated `;` accepted; respects activ
   or ending in `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, or `.xlsx`.
 - **Semantics:** `WHERE` predicates use `COALESCE((<cond>), false)` for SQL-exact `NULL`
   handling; `DEFAULT` values expand from column definitions; generated columns are recomputed
-  from updated/inserted values (targeting a generated column directly throws `WHAT IF cannot update generated column` or `WHAT IF cannot insert into generated column`); `INSERT ... SELECT` reads the pre-insert state; user `WITH` CTEs inside the query keep their declaration order.
+  from updated/inserted values (targeting a generated column directly throws `WHAT IF cannot update generated column` or `WHAT IF cannot insert into generated column`); views referencing modified tables are expanded and rewritten to reflect mutations; macros whose body reads a modified table fail with `WHAT IF cannot propagate mutations into macro` (inline the expression or use `CREATE SCENARIO`); `INSERT ... SELECT` reads the pre-insert state; user `WITH` CTEs inside the query keep their declaration order.
+- **DuckDB CLI multi-line safety warning:** DuckDB's interactive/piped CLI splits statements on
+  any line ending in `;`, even inside `WHAT IF (...)`. A line-ending `;` inside a multi-line
+  `WHAT IF` closes the statement early and **executes the following `DELETE` / `UPDATE` /
+  `INSERT` against the live database**. Put chained DML on one line (`WHAT IF (UPDATE t ...; DELETE FROM t ...)`)
+  or omit the trailing `;` before `)`.
 - **No constraint enforcement:** because no storage sink executes, `PRIMARY KEY`, `UNIQUE`,
   `NOT NULL`, `CHECK`, and `FOREIGN KEY` constraints are **not** checked in `WHAT IF`. Use
   `CREATE SCENARIO` when validating constraints or preparing a merge.

@@ -41,7 +41,9 @@ More errors (`key_columns`, DuckLake pins, macro/creation edge cases): [behaviou
 | `Catalog qualifiers are not permitted in …` | `db.schema.tbl` in `WITH KEYS`, `ADD KEYS`, or `DIFF ... ON` | omit catalog qualifier (`tbl` or `schema.tbl`) |
 | `Catalog qualifier '…' does not match host database '…'` | foreign catalog in `AT (SCENARIO => ...)` / `scenario_table` | omit foreign catalog prefix |
 | `WHAT IF does not support …; use a persistent scenario (CREATE SCENARIO) instead` | `UPDATE ... FROM`, `DELETE ... USING`, `ON CONFLICT`, `MERGE INTO`, `RETURNING`, tuple `SET`, `AT` on target, DML CTEs, DDL | use `CREATE SCENARIO` + `ATTACH` |
-| `WHAT IF only supports INSERT, UPDATE, and DELETE` | e.g., `TRUNCATE` inside `WHAT IF` | use `CREATE SCENARIO` + `ATTACH` |
+| `WHAT IF only supports INSERT, UPDATE, and DELETE` | e.g. `TRUNCATE` in `WHAT IF` (note: CLI line-ending `;` runs later DML live!) | use `CREATE SCENARIO` |
+| `WHAT IF cannot propagate mutations into macro` | macro reads modified table | inline or `CREATE SCENARIO` |
+| `overrides macro` | detached Tier 3 macro call | `ATTACH SCENARIO` first |
 | `WHAT IF cannot update generated column` / `WHAT IF cannot insert into generated column` | targeted a generated column directly | write base columns; generated cols recompute |
 | `cannot be combined with scenario table rewriting` / `cannot be combined with WHAT IF` | `AT (VERSION\|TIMESTAMP => ...)` inside `COMPARE`/`IN`/`WHAT IF` | omit `AT (VERSION\|TIMESTAMP)` or query outside |
 | `DDL operations are not permitted in scenarios` | table/view/index DDL in a scenario | change the base (macros excepted) |
@@ -68,9 +70,9 @@ Every verb is a table function (`CALL f(...)` and `SELECT * FROM f(...)` both wo
 | `scenario_freeze(name)` / `scenario_unfreeze(name)` | `success` | Reject/allow writes. Merged scenarios stay frozen. |
 | `scenario_list()` | `scenario_id, name, mode, frozen, parent, created_at, description, merged_at` | Works under `USE <scenario>`. |
 | `scenario_table(table_name, scenario)` | `<table cols>` | **Table FIRST** (opposite of `scenario_diff`). Fast path if attached. Backs `AT (SCENARIO => ...)`. |
-| `scenario_compare(scenarios, query_sql)` | `scenario, <query cols>` | Fan-out `UNION ALL`. Backs `COMPARE SCENARIOS`. No macro rewrite. |
-| `scenario_eval(scenario, query_sql)` | `<query cols>` | Zero-ATTACH single-scenario query. Backs `IN SCENARIO`. No macro rewrite. |
-| `scenario_what_if(dml_sql, query_sql, compare := false)` | `<query cols>` | Pure CTE rewrite, **no constraints**, zero metadata writes. Backs `WHAT IF`. |
+| `scenario_compare(scenarios, query_sql)` | `scenario, <query cols>` | Fan-out `UNION ALL`. Attached macros dispatch. |
+| `scenario_eval(scenario, query_sql)` | `<query cols>` | Zero-ATTACH single query. Attached macros dispatch. |
+| `scenario_what_if(dml_sql, query_sql, compare := false)` | `<query cols>` | CTE rewrite, no constraints; views expand. |
 | `scenario_diff(s, table)` / `(a, b, table)` | `<keys>, change_type, column_name, old_value, new_value` | `old` = `a`, `new` = `b`; `'main'` = origin/pin. |
 | `scenario_diff_summary(s)` | `table_name, rows_added, rows_modified, rows_removed` | Tables written only. |
 | `scenario_diff_macros(s)` / `(a, b)` | `schema_name, macro_name, macro_type, change_type, old_definition, new_definition` | Kept after merge. `'main'` case-insensitive. |

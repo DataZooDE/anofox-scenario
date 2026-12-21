@@ -262,6 +262,9 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 		scan_columns.push_back(col);
 		return scan_columns.size() - 1;
 	};
+	auto pk_to_logical = [&](idx_t pk_phys) -> idx_t {
+		return bind_data.entry.GetColumns().GetColumn(PhysicalIndex(pk_phys)).Logical().index;
+	};
 	for (auto &col : input.column_indexes) {
 		auto id = col.GetPrimaryIndex();
 		ScenarioScanOutputMapping mapping;
@@ -272,7 +275,7 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 			mapping.is_rowno = true;
 		} else if (id >= SCENARIO_KEY_COLUMN_START && id < SCENARIO_KEY_COLUMN_START + bind_data.pk_columns.size()) {
 			auto k = id - SCENARIO_KEY_COLUMN_START;
-			mapping.scan_pos = find_or_add_scan_column(ColumnIndex(bind_data.pk_columns[k]));
+			mapping.scan_pos = find_or_add_scan_column(ColumnIndex(pk_to_logical(bind_data.pk_columns[k])));
 		} else {
 			mapping.scan_pos = find_or_add_scan_column(col);
 		}
@@ -281,14 +284,14 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 	// PK columns are always scanned when a delta exists (suppression keys)
 	if (has_delta) {
 		for (auto pk_col : bind_data.pk_columns) {
-			result->key_positions.push_back(find_or_add_scan_column(ColumnIndex(pk_col)));
+			result->key_positions.push_back(find_or_add_scan_column(ColumnIndex(pk_to_logical(pk_col))));
 		}
 	}
 	if (scan_columns.empty()) {
 		// only synthesized columns projected (__scenario_rowno/origin) and no
 		// delta whose keys would be scanned - a table never written (#34):
-		// storage still needs a column to count rows by
-		find_or_add_scan_column(ColumnIndex(0));
+		// storage still needs a physical column to count rows by
+		find_or_add_scan_column(ColumnIndex((*bind_data.entry.GetColumns().Physical().begin()).Logical().index));
 	}
 	// --- remap pushed filters onto the base scan list ------------------------
 	// input.filters are keyed by *output* position (input.column_indexes).
@@ -398,7 +401,7 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 			} else if (id >= SCENARIO_KEY_COLUMN_START) {
 				auto k = id - SCENARIO_KEY_COLUMN_START;
 				output_types.push_back(
-				    bind_data.entry.GetColumn(LogicalIndex(bind_data.pk_columns[k])).Type());
+				    bind_data.entry.GetColumns().GetColumn(PhysicalIndex(bind_data.pk_columns[k])).Type());
 			} else {
 				output_types.push_back(bind_data.entry.GetColumn(LogicalIndex(id)).Type());
 			}
@@ -467,7 +470,8 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 				auto k = id - SCENARIO_KEY_COLUMN_START;
 				delta_pos_for_output.push_back(find_or_add_delta(bind_data.pk_columns[k]));
 			} else {
-				delta_pos_for_output.push_back(find_or_add_delta(id));
+				delta_pos_for_output.push_back(
+				    find_or_add_delta(bind_data.entry.GetColumn(LogicalIndex(id)).Physical().index));
 			}
 		}
 		vector<idx_t> delta_key_positions;
@@ -574,8 +578,8 @@ unique_ptr<GlobalTableFunctionState> ScenarioScanInitGlobal(ClientContext &conte
 			for (idx_t k = 0; point_lookup && k < bind_data.pk_columns.size(); k++) {
 				scenario_compat::ForEachTableFilter(*input.filters, [&](idx_t out_pos, const TableFilter &filter) {
 					auto id = input.column_indexes[out_pos].GetPrimaryIndex();
-					if (!point_values[k].empty() ||
-					    (id != bind_data.pk_columns[k] && id != SCENARIO_KEY_COLUMN_START + k)) {
+					auto pk_logical = pk_to_logical(bind_data.pk_columns[k]);
+					if (!point_values[k].empty() || (id != pk_logical && id != SCENARIO_KEY_COLUMN_START + k)) {
 						return;
 					}
 					vector<Value> values;

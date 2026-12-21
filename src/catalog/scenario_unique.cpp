@@ -53,21 +53,57 @@ void ScenarioBaseUniqueProbe::Initialize(ScenarioTableEntry &entry_p, const vect
 	                                   });
 }
 
-void ScenarioBaseUniqueProbe::ProbePrimaryKey(DataChunk &rows) {
-	if (!key_index || rows.size() == 0) {
+void ScenarioBaseUniqueProbe::ProbePrimaryKey(ClientContext &context, DataChunk &rows) {
+	if (rows.size() == 0) {
 		return;
 	}
-	scenario_compat::VerifyAppend(key_index, rows);
+	if (key_index) {
+		scenario_compat::VerifyAppend(key_index, rows);
+		return;
+	}
+	// Declared key_columns over a table without a base PRIMARY KEY index:
+	// verify inserted/moved keys do not collide with any existing base row.
+	if (key_columns.empty() || !entry || !entry->base_entry.IsDuckTable()) {
+		return;
+	}
+	unordered_set<string> candidate_keys;
+	for (idx_t i = 0; i < rows.size(); i++) {
+		candidate_keys.insert(ScenarioDelta::MakeKey(rows, i, key_columns));
+	}
+	auto &base = entry->base_entry.Cast<DuckTableEntry>();
+	vector<StorageIndex> scan_cols;
+	vector<LogicalType> scan_types;
+	vector<idx_t> key_positions;
+	for (idx_t k = 0; k < key_columns.size(); k++) {
+		auto col_idx = key_columns[k];
+		scan_cols.emplace_back(col_idx);
+		scan_types.push_back(entry->GetColumns().GetColumn(PhysicalIndex(col_idx)).Type());
+		key_positions.push_back(k);
+	}
+	bool collided = false;
+	ScenarioDelta::ScanTableRows(context, base, std::move(scan_cols), scan_types,
+	                             [&](DataChunk &chunk, idx_t row) {
+		                             if (candidate_keys.count(ScenarioDelta::MakeKey(chunk, row, key_positions)) > 0) {
+			                             collided = true;
+			                             return false;
+		                             }
+		                             return true;
+	                             });
+	if (collided) {
+		throw ConstraintException(
+		    "Duplicate key violates primary key constraint on scenario table \"%s\": the key exists in the base table",
+		    dc::Str(entry->name));
+	}
 }
 
 void ScenarioBaseUniqueProbe::CollectReplaced(ClientContext &context, DuckTableEntry &delta_table,
                                               const vector<vector<Value>> &pending_replaced, vector<row_t> &row_ids,
                                               vector<vector<Value>> &rows) {
 	auto &base = entry->base_entry.Cast<DuckTableEntry>();
-	auto column_count = entry->GetColumns().LogicalColumnCount();
+	auto column_count = entry->GetColumns().PhysicalColumnCount();
 	vector<LogicalType> table_types;
 	for (idx_t col = 0; col < column_count; col++) {
-		table_types.push_back(entry->GetColumn(LogicalIndex(col)).Type());
+		table_types.push_back(entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 	}
 
 	// 1. keys the scenario replaced: 'D'/'U' delta rows plus this statement's
@@ -227,10 +263,10 @@ void ScenarioBaseUniqueProbe::ProbeSecondary(ClientContext &context, DuckTableEn
 	vector<vector<Value>> replaced_rows;
 	CollectReplaced(context, delta_table, pending_replaced, replaced_row_ids, replaced_rows);
 
-	auto column_count = entry->GetColumns().LogicalColumnCount();
+	auto column_count = entry->GetColumns().PhysicalColumnCount();
 	vector<LogicalType> table_types;
 	for (idx_t col = 0; col < column_count; col++) {
-		table_types.push_back(entry->GetColumn(LogicalIndex(col)).Type());
+		table_types.push_back(entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 	}
 	for (auto &index_entry : secondary_indexes) {
 		auto mask = scenario_compat::MakeUniqueMask(index_entry);
@@ -264,10 +300,10 @@ void ScenarioBaseUniqueProbe::ProbeKeyless(ClientContext &context, DuckTableEntr
 	if (!count_column.IsValid()) {
 		return; // pre-v0.4.1 delta: keyless writes are gated elsewhere
 	}
-	auto column_count = entry->GetColumns().LogicalColumnCount();
+	auto column_count = entry->GetColumns().PhysicalColumnCount();
 	vector<LogicalType> table_types;
 	for (idx_t col = 0; col < column_count; col++) {
-		table_types.push_back(entry->GetColumn(LogicalIndex(col)).Type());
+		table_types.push_back(entry->GetColumns().GetColumn(PhysicalIndex(col)).Type());
 	}
 	// NULL-free tuple of one unique index in a row ("" = has a NULL: never conflicts)
 	auto tuple_of = [](const vector<idx_t> &columns, const std::function<Value(idx_t)> &get) {
