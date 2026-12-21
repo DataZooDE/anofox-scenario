@@ -6,6 +6,8 @@ How `anofox-scenario` works internally. If you only want to *use* the extension,
 the [User Guides (Stream 1)](../guide/01-getting-started.md) or
 [API Reference](../API_REFERENCE.md) instead.
 
+![anofox-scenario Architecture Overview](../assets/architecture-overview.svg)
+
 ---
 
 ## The Core Idea: Delta-Main + Catalog Extension

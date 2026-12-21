@@ -15,6 +15,10 @@
   <a href="#-claude-code-skills-ai-pair-programming"><img src="https://img.shields.io/badge/Claude_Code-AI_skills_plugin-8A2BE2.svg" alt="Claude Code AI skills plugin"></a>
 </p>
 
+<p align="center">
+  <img src="docs/assets/architecture-overview.svg" alt="anofox-scenario architecture: DuckDB tables, DuckLake catalogs, read-only files, and parent scenarios flow through the optional DuckDB 2.0 Scenario SQL dialect or standard Scenario Catalog and portable SQL API into five core engine subsystems producing what-if KPI comparisons, typed diffs and drift reports, atomic merge-back, and frozen audit snapshots" width="880">
+</p>
+
 ---
 
 **anofox-scenario** gives you Git-like branches, multi-scenario KPI comparisons, dry-run
