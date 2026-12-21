@@ -95,12 +95,14 @@ lines rather than dropping it. Current cases:
   scenario's `same row twice` check; `WHEN MATCHED THEN DELETE` matched twice deletes the row once
   on 1.5 but fails on 2.0, on plain tables as on scenarios - the test runs it with
   `statement maybe` against a plain-table oracle and requires the same end state.
-- `scenario_grammar_activation.test`, `scenario_ddl_syntax.test`,
-  `scenario_diff_merge_syntax.test`, `scenario_tier3_reads.test`, `scenario_what_if.test`,
-  `scenario_anofox_domains.test`: DuckDB 2.0+ PEG syntax tests. On DuckDB 1.5.6,
-  `ANOFOX_SCENARIO_HAS_PEG_GRAMMAR` is `0` (`ScenarioGrammar::Register` is a no-op) while the
-  backing table functions (`scenario_create_attach`, `scenario_table`, `scenario_compare`,
-  `scenario_eval`, `scenario_what_if`) compile and run identically on both lines.
+- `test/sql_peg/*.test_peg` (`scenario_grammar_activation.test_peg`, `scenario_ddl_syntax.test_peg`,
+  `scenario_diff_merge_syntax.test_peg`, `scenario_tier3_reads.test_peg`, `scenario_what_if.test_peg`,
+  `scenario_anofox_domains.test_peg`, `scenario_exploratory_fixes.test_peg`): DuckDB 2.0+ PEG syntax tests,
+  executed through `test/cpp/test_peg_syntax.cpp` when `ANOFOX_SCENARIO_HAS_PEG_GRAMMAR=1`. On
+  DuckDB 1.5.6, `ANOFOX_SCENARIO_HAS_PEG_GRAMMAR` is `0` (`ScenarioGrammar::Register` is a
+  no-op) so the PEG test cases are skipped while `test/sql/scenario_exploratory_portable.test`
+  and the backing table functions (`scenario_create_attach`, `scenario_table`,
+  `scenario_compare`, `scenario_eval`, `scenario_what_if`) run on both lines.
 
 ## Finding out what changed
 

@@ -15,13 +15,13 @@ description: >
   `key_columns`, drift, read-only errors, transactions, and USE unwrapping. Not a workflow —
   route modelling to `anofox-scenario-what-if`, dry runs to `anofox-scenario-safe-change`,
   approvals to `anofox-scenario-snapshot-audit`.
-version: 2026.12.20
+version: 2026.12.21
 user-invocable: false
 ---
 
 # Anofox Scenario — Reference & Troubleshooting
 
-**Extension:** `anofox_scenario` v2026.12.20 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
+**Extension:** `anofox_scenario` v2026.12.21 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
 
 Extended semantics, Python, sharing, portable-function examples, and rarer errors:
 [behaviour.md](behaviour.md). Full spec: `docs/API_REFERENCE.md`.

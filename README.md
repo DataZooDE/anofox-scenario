@@ -418,7 +418,7 @@ cd anofox-scenario
 
 GEN=ninja make          # fast incremental build
 make debug              # debug build with symbols
-make test               # 3,800+ assertions across 66 test files (64 SQL + 2 C++)
+make test               # 3,800+ assertions across 58 portable SQL + 7 DuckDB 2.0 PEG + 3 C++ tests
 GEN=ninja make release && make check-docs && make check-examples
 scripts/check_compat_stray_headers.sh
 

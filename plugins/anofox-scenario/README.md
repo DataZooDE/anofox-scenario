@@ -1,6 +1,6 @@
 # anofox-scenario Claude Code Plugin
 
-Installable skills for the [`anofox_scenario`](../../README.md) DuckDB extension (v2026.12.20).
+Installable skills for the [`anofox_scenario`](../../README.md) DuckDB extension (v2026.12.21).
 Every SQL example inside these skills is verified against the release build by
 `make check-docs`.
 

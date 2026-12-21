@@ -1,4 +1,4 @@
-# name: test/sql/scenario_what_if.test
+# name: test/sql_peg/scenario_what_if.test_peg
 # description: R5: Tier 4 ephemeral inline WHAT IF queries, NULL-safe predicates, read-only/view/Parquet, zero registry writes
 # group: [anofox_scenario]
 

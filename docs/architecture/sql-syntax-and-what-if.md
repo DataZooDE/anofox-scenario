@@ -2,7 +2,7 @@
 
 # 4-Tier SQL Syntax (DuckDB 2.0 PEG) & `WHAT IF` Engine
 
-> **See in practice:** [01 Getting Started](../guide/01-getting-started.md) · [03 What-If & Comparison](../guide/03-what-if-and-comparison.md) · [API Reference: 4-Tier SQL Syntax](../API_REFERENCE.md#4-tier-sql-syntax-duckdb-20) · Tests: `scenario_grammar_activation.test`, `scenario_ddl_syntax.test`, `scenario_diff_merge_syntax.test`, `scenario_tier3_reads.test`, `scenario_what_if.test`, `scenario_anofox_domains.test`
+> **See in practice:** [01 Getting Started](../guide/01-getting-started.md) · [03 What-If & Comparison](../guide/03-what-if-and-comparison.md) · [API Reference: 4-Tier SQL Syntax](../API_REFERENCE.md#4-tier-sql-syntax-duckdb-20) · Tests (`test/sql_peg/`): `scenario_grammar_activation.test_peg`, `scenario_ddl_syntax.test_peg`, `scenario_diff_merge_syntax.test_peg`, `scenario_tier3_reads.test_peg`, `scenario_what_if.test_peg`, `scenario_anofox_domains.test_peg`, `scenario_exploratory_fixes.test_peg`
 
 ---
 

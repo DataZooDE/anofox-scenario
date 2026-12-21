@@ -1,4 +1,4 @@
-# name: test/sql/scenario_anofox_domains.test
+# name: test/sql_peg/scenario_anofox_domains.test_peg
 # description: DoD: End-to-end DataZoo/Anofox domain workflows using the 4-tier scenario SQL syntax
 # group: [anofox_scenario]
 

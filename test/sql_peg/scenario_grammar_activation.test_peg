@@ -1,4 +1,4 @@
-# name: test/sql/scenario_grammar_activation.test
+# name: test/sql_peg/scenario_grammar_activation.test_peg
 # description: R1: PEG grammar & dialect activation and contextual keyword non-regression
 # group: [anofox_scenario]
 

@@ -1,4 +1,4 @@
-# name: test/sql/scenario_tier3_reads.test
+# name: test/sql_peg/scenario_tier3_reads.test_peg
 # description: R4: Tier 3 zero-ATTACH reads (AT SCENARIO =>), COMPARE SCENARIOS, IN SCENARIO, and direct backing functions
 # group: [anofox_scenario]
 

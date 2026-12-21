@@ -1,16 +1,11 @@
-# name: test/sql/scenario_exploratory_fixes.test
-# description: Regression tests for all bugs uncovered by exploratory persona testing swarm (PR #76)
+# name: test/sql/scenario_exploratory_portable.test
+# description: Portable (DuckDB 1.5.6 + 2.0) regression tests for PR #76 exploratory persona fixes
 # group: [anofox_scenario]
 
 require anofox_scenario
 
-require parquet
-
-statement ok
-SET active_grammar_extensions = ['scenario'];
-
 # ==============================================================================
-# P0-1: VIRTUAL generated columns (trailing & middle) across DML/MERGE/DIFF/AT
+# P0-1: VIRTUAL generated columns (trailing & middle) across DML/MERGE/DIFF/table
 # ==============================================================================
 
 statement ok
@@ -24,7 +19,7 @@ statement ok
 INSERT INTO gen_t (id, name) VALUES (1, 'Alice'), (2, 'Carol');
 
 statement ok
-CREATE SCENARIO s_gen ATTACH AS s_gen;
+CALL scenario_create_attach('s_gen', alias := 's_gen');
 
 statement ok
 UPDATE s_gen.gen_t SET name = 'BOB' WHERE id = 1;
@@ -52,7 +47,7 @@ SELECT * FROM s_gen.gen_t ORDER BY id;
 4	Dan	dan
 
 query ITTTT
-SELECT * FROM (DIFF SCENARIO s_gen ON gen_t) ORDER BY id;
+SELECT * FROM scenario_diff('s_gen', 'gen_t') ORDER BY id;
 ----
 1	modified	name	Alice	BOBBY
 2	removed	NULL	NULL	NULL
@@ -60,17 +55,17 @@ SELECT * FROM (DIFF SCENARIO s_gen ON gen_t) ORDER BY id;
 4	added	NULL	NULL	NULL
 
 statement ok
-DETACH SCENARIO s_gen;
+DETACH s_gen;
 
 query ITT
-SELECT * FROM gen_t AT (SCENARIO => 's_gen') ORDER BY id;
+SELECT * FROM scenario_table('gen_t', 's_gen') ORDER BY id;
 ----
 1	BOBBY	bobby
 3	EVELYN	evelyn
 4	Dan	dan
 
 statement ok
-MERGE SCENARIO s_gen;
+CALL scenario_merge('s_gen');
 
 query ITT
 SELECT * FROM gen_t ORDER BY id;
@@ -80,7 +75,7 @@ SELECT * FROM gen_t ORDER BY id;
 4	Dan	dan
 
 statement ok
-DROP SCENARIO s_gen;
+CALL scenario_drop('s_gen');
 
 # Middle VIRTUAL generated column + materialized mode
 statement ok
@@ -94,7 +89,7 @@ statement ok
 INSERT INTO gen_mid (id, x) VALUES (1, 2);
 
 statement ok
-CREATE MATERIALIZED SCENARIO sm_gen ATTACH AS sm_gen;
+CALL scenario_create_attach('sm_gen', mode := 'materialized', alias := 'sm_gen');
 
 statement ok
 UPDATE sm_gen.gen_mid SET x = 5 WHERE id = 1;
@@ -105,10 +100,10 @@ SELECT id, y, x FROM sm_gen.gen_mid ORDER BY id;
 1	50	5
 
 statement ok
-DETACH SCENARIO sm_gen;
+DETACH sm_gen;
 
 statement ok
-DROP SCENARIO sm_gen;
+CALL scenario_drop('sm_gen');
 
 # Keyless table with VIRTUAL generated column
 statement ok
@@ -122,7 +117,7 @@ statement ok
 INSERT INTO gen_bag (id, label) VALUES (1, 'a'), (2, 'b');
 
 statement ok
-CREATE SCENARIO sb_gen ATTACH AS sb_gen;
+CALL scenario_create_attach('sb_gen', alias := 'sb_gen');
 
 statement ok
 UPDATE sb_gen.gen_bag SET label = 'z' WHERE id = 1;
@@ -136,10 +131,10 @@ SELECT * FROM sb_gen.gen_bag ORDER BY id;
 1	z	Z
 
 statement ok
-DETACH SCENARIO sb_gen;
+DETACH sb_gen;
 
 statement ok
-MERGE SCENARIO sb_gen;
+CALL scenario_merge('sb_gen');
 
 query ITT
 SELECT * FROM gen_bag ORDER BY id;
@@ -147,10 +142,10 @@ SELECT * FROM gen_bag ORDER BY id;
 1	z	Z
 
 statement ok
-DROP SCENARIO sb_gen;
+CALL scenario_drop('sb_gen');
 
 # ==============================================================================
-# P1-1: MERGE SCENARIO on tables with LIST / ARRAY / MAP / STRUCT columns
+# P1-1: scenario_merge on tables with LIST / ARRAY / MAP / STRUCT columns
 # ==============================================================================
 
 statement ok
@@ -167,16 +162,16 @@ statement ok
 INSERT INTO tc_complex VALUES (1, 1, [1, 2], [3, 4], MAP {'k': 5}, {'a': 6, 'b': 'x'});
 
 statement ok
-CREATE SCENARIO s_cplx ATTACH AS s_cplx;
+CALL scenario_create_attach('s_cplx', alias := 's_cplx');
 
 statement ok
 UPDATE s_cplx.tc_complex SET v = 2 WHERE id = 1;
 
 statement ok
-DETACH SCENARIO s_cplx;
+DETACH s_cplx;
 
 statement ok
-MERGE SCENARIO s_cplx;
+CALL scenario_merge('s_cplx');
 
 query IITTTT
 SELECT id, v, tags::VARCHAR, vec::VARCHAR, props::VARCHAR, meta::VARCHAR FROM tc_complex ORDER BY id;
@@ -184,20 +179,19 @@ SELECT id, v, tags::VARCHAR, vec::VARCHAR, props::VARCHAR, meta::VARCHAR FROM tc
 1	2	[1, 2]	[3, 4]	{k=5}	{'a': 6, 'b': x}
 
 statement ok
-DROP SCENARIO s_cplx;
+CALL scenario_drop('s_cplx');
 
-# Updating the LIST column itself also merges cleanly
 statement ok
-CREATE SCENARIO s_cplx2 ATTACH AS s_cplx2;
+CALL scenario_create_attach('s_cplx2', alias := 's_cplx2');
 
 statement ok
 UPDATE s_cplx2.tc_complex SET tags = [9, 10] WHERE id = 1;
 
 statement ok
-DETACH SCENARIO s_cplx2;
+DETACH s_cplx2;
 
 statement ok
-MERGE SCENARIO s_cplx2;
+CALL scenario_merge('s_cplx2');
 
 query IT
 SELECT id, tags::VARCHAR FROM tc_complex ORDER BY id;
@@ -205,7 +199,7 @@ SELECT id, tags::VARCHAR FROM tc_complex ORDER BY id;
 1	[9, 10]
 
 statement ok
-DROP SCENARIO s_cplx2;
+CALL scenario_drop('s_cplx2');
 
 # ==============================================================================
 # P1-2: ALTER TABLE ADD COLUMN with deterministic expression defaults
@@ -218,7 +212,7 @@ statement ok
 INSERT INTO t_expr VALUES (1, 10), (2, 20);
 
 statement ok
-CREATE SCENARIO s_expr ATTACH AS s_expr;
+CALL scenario_create_attach('s_expr', alias := 's_expr');
 
 statement ok
 UPDATE s_expr.t_expr SET v = 11 WHERE id = 1;
@@ -239,7 +233,7 @@ SELECT id, v, c_expr, c_arith, c_concat FROM s_expr.t_expr ORDER BY id;
 2	20	EU	3	ab
 
 query TTTT
-SELECT table_name, key, action, conflict FROM (PREVIEW MERGE SCENARIO s_expr);
+SELECT table_name, key, action, conflict FROM scenario_merge_preview('s_expr');
 ----
 t_expr	1	update	false
 
@@ -252,13 +246,13 @@ SELECT c_uuid IS NULL FROM s_expr.t_expr WHERE id = 1;
 true
 
 statement ok
-DETACH SCENARIO s_expr;
+DETACH s_expr;
 
 statement ok
-DROP SCENARIO s_expr;
+CALL scenario_drop('s_expr');
 
 # ==============================================================================
-# P1-3: WHAT IF over views (rewrites!) and macros reading modified tables (error!)
+# P1-3: scenario_what_if over views (rewrites!) and macros (error!)
 # ==============================================================================
 
 statement ok
@@ -274,18 +268,20 @@ statement ok
 CREATE VIEW v_wif_sum AS SELECT sum(cap) AS total_cap FROM v_wif_sub;
 
 query TTR
-SELECT * FROM (
-    WHAT IF (UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1')
-    COMPARE (SELECT sub_id, cap FROM v_wif_sub WHERE sub_id = 'S1')
+SELECT * FROM scenario_what_if(
+    $$UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1'$$,
+    $$SELECT sub_id, cap FROM v_wif_sub WHERE sub_id = 'S1'$$,
+    compare := true
 ) ORDER BY scenario;
 ----
 main	S1	95.0
 what_if	S1	200.0
 
 query TR
-SELECT * FROM (
-    WHAT IF (UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1')
-    COMPARE (SELECT total_cap FROM v_wif_sum)
+SELECT * FROM scenario_what_if(
+    $$UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1'$$,
+    $$SELECT total_cap FROM v_wif_sum$$,
+    compare := true
 ) ORDER BY scenario;
 ----
 main	145.0
@@ -298,23 +294,27 @@ statement ok
 CREATE MACRO wif_rows() AS TABLE SELECT sub_id, cap FROM wif_sub;
 
 statement error
-WHAT IF (UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1')
-SELECT wif_total_cap();
+SELECT * FROM scenario_what_if(
+    $$UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1'$$,
+    $$SELECT wif_total_cap()$$
+);
 ----
 WHAT IF cannot propagate mutations into macro 'wif_total_cap'
 
 statement error
-WHAT IF (UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1')
-SELECT * FROM wif_rows();
+SELECT * FROM scenario_what_if(
+    $$UPDATE wif_sub SET cap = 200.0 WHERE sub_id = 'S1'$$,
+    $$SELECT * FROM wif_rows()$$
+);
 ----
 WHAT IF cannot propagate mutations into macro 'wif_rows'
 
 # ==============================================================================
-# P1-5: USE ro; matches ro.<table> and unqualified <table> in WHAT IF
+# P1-5: USE ro; matches ro.<table> and unqualified <table> in scenario_what_if
 # ==============================================================================
 
 statement ok
-ATTACH '{TEST_DIR}/ro_whatif.duckdb' AS ro_seed;
+ATTACH '{TEST_DIR}/ro_whatif_p.duckdb' AS ro_seed;
 
 statement ok
 CREATE TABLE ro_seed.ro_claims (id INT PRIMARY KEY, amt DOUBLE);
@@ -326,24 +326,26 @@ statement ok
 DETACH ro_seed;
 
 statement ok
-ATTACH '{TEST_DIR}/ro_whatif.duckdb' AS ro (READ_ONLY);
+ATTACH '{TEST_DIR}/ro_whatif_p.duckdb' AS ro (READ_ONLY);
 
 statement ok
 USE ro;
 
 query TIR
-SELECT * FROM (
-    WHAT IF (UPDATE ro.ro_claims SET amt = 999.0 WHERE id = 1)
-    COMPARE (SELECT id, amt FROM ro_claims WHERE id = 1)
+SELECT * FROM scenario_what_if(
+    $$UPDATE ro.ro_claims SET amt = 999.0 WHERE id = 1$$,
+    $$SELECT id, amt FROM ro_claims WHERE id = 1$$,
+    compare := true
 ) ORDER BY scenario;
 ----
 main	1	100.0
 what_if	1	999.0
 
 query TIR
-SELECT * FROM (
-    WHAT IF (UPDATE ro_claims SET amt = 555.0 WHERE id = 1)
-    COMPARE (SELECT id, amt FROM ro.ro_claims WHERE id = 1)
+SELECT * FROM scenario_what_if(
+    $$UPDATE ro_claims SET amt = 555.0 WHERE id = 1$$,
+    $$SELECT id, amt FROM ro.ro_claims WHERE id = 1$$,
+    compare := true
 ) ORDER BY scenario;
 ----
 main	1	100.0
@@ -381,19 +383,20 @@ statement ok
 CREATE VIEW v_mc AS SELECT id, matching.cls(s) AS c FROM mc_t;
 
 statement ok
-CREATE SCENARIO sc_mac ATTACH AS sc_mac;
+CALL scenario_create_attach('sc_mac', alias := 'sc_mac');
 
 statement ok
 CREATE OR REPLACE MACRO sc_mac.matching.cls(x) AS 'FROM_MACRO';
 
 query TI
-SELECT c, count(*) AS cnt FROM v_mc AT (SCENARIO => 'sc_mac') GROUP BY c;
+SELECT c, count(*) AS cnt FROM scenario_table('v_mc', 'sc_mac') GROUP BY c;
 ----
 FROM_MACRO	2
 
 query TTI
-SELECT * FROM (
-    COMPARE SCENARIOS (main, sc_mac) AS (SELECT c, count(*) AS cnt FROM v_mc GROUP BY c)
+SELECT * FROM scenario_compare(
+    ['main', 'sc_mac'],
+    $$SELECT c, count(*) AS cnt FROM v_mc GROUP BY c$$
 ) ORDER BY scenario, c;
 ----
 main	HI	1
@@ -401,23 +404,26 @@ main	LO	1
 sc_mac	FROM_MACRO	2
 
 statement ok
-DETACH SCENARIO sc_mac;
+DETACH sc_mac;
 
 statement error
-SELECT c, count(*) AS cnt FROM v_mc AT (SCENARIO => 'sc_mac') GROUP BY c;
+SELECT c, count(*) AS cnt FROM scenario_table('v_mc', 'sc_mac') GROUP BY c;
 ----
 overrides macro 'matching.cls', which requires the scenario to be attached
 
 statement error
-COMPARE SCENARIOS (main, sc_mac) AS (SELECT c, count(*) AS cnt FROM v_mc GROUP BY c);
+SELECT * FROM scenario_compare(
+    ['main', 'sc_mac'],
+    $$SELECT c, count(*) AS cnt FROM v_mc GROUP BY c$$
+);
 ----
 overrides macro 'matching.cls', which requires the scenario to be attached
 
 statement ok
-DROP SCENARIO sc_mac;
+CALL scenario_drop('sc_mac');
 
 # ==============================================================================
-# P1-7: WITH KEYS / key_columns base duplicate & NULL/generated validation
+# P1-7: key_columns base duplicate, NULL, and generated validation
 # ==============================================================================
 
 statement ok
@@ -427,7 +433,7 @@ statement ok
 INSERT INTO cp_pk VALUES ('A', 'B', 'orig');
 
 statement ok
-CREATE SCENARIO sk_pk WITH KEYS (cp_pk (l, r)) ATTACH AS sk_pk;
+CALL scenario_create_attach('sk_pk', key_columns := MAP {'cp_pk': ['l', 'r']}, alias := 'sk_pk');
 
 statement error
 INSERT INTO sk_pk.cp_pk VALUES ('A', 'B', 'dup_of_base');
@@ -435,10 +441,10 @@ INSERT INTO sk_pk.cp_pk VALUES ('A', 'B', 'dup_of_base');
 Duplicate key violates primary key constraint
 
 statement ok
-DETACH SCENARIO sk_pk;
+DETACH sk_pk;
 
 statement ok
-DROP SCENARIO sk_pk;
+CALL scenario_drop('sk_pk');
 
 statement ok
 CREATE TABLE dup_base (k INT, v VARCHAR);
@@ -447,7 +453,7 @@ statement ok
 INSERT INTO dup_base VALUES (1, 'a'), (1, 'b');
 
 statement error
-CREATE SCENARIO s_dupkey WITH KEYS (dup_base (k));
+CALL scenario_create('s_dupkey', key_columns := MAP {'dup_base': ['k']});
 ----
 base table contains duplicate values in declared key
 
@@ -458,7 +464,7 @@ statement ok
 INSERT INTO null_base VALUES (NULL, 'a');
 
 statement error
-CREATE SCENARIO s_nullkey WITH KEYS (null_base (k));
+CALL scenario_create('s_nullkey', key_columns := MAP {'null_base': ['k']});
 ----
 base table contains NULL values in declared key
 
@@ -466,7 +472,7 @@ statement ok
 CREATE TABLE gen_key_tbl (x INT, g INT GENERATED ALWAYS AS (x + 1) VIRTUAL);
 
 statement error
-CREATE SCENARIO s_genkey WITH KEYS (gen_key_tbl (g));
+CALL scenario_create('s_genkey', key_columns := MAP {'gen_key_tbl': ['g']});
 ----
 generated column 'g' cannot be used as a key
 
@@ -481,7 +487,7 @@ statement ok
 INSERT INTO sub_q VALUES ('H1', 110);
 
 statement ok
-CREATE SCENARIO s_qual ATTACH AS s_qual;
+CALL scenario_create_attach('s_qual', alias := 's_qual');
 
 statement ok
 UPDATE s_qual.sub_q SET kv = 220 WHERE id = 'H1';
@@ -514,17 +520,17 @@ main	110
 what_if	330
 
 statement ok
-DETACH SCENARIO s_qual;
+DETACH s_qual;
 
 statement ok
-DROP SCENARIO s_qual;
+CALL scenario_drop('s_qual');
 
 # ==============================================================================
 # P1-9: Scenario name 'main' is reserved
 # ==============================================================================
 
 statement error
-CREATE SCENARIO main;
+CALL scenario_create('main');
 ----
 Scenario name 'main' is reserved
 
@@ -564,7 +570,7 @@ SELECT * FROM scenario_what_if('UPDATE piv_t SET val = 1', 'PIVOT piv_t ON cat U
 cannot contain an unbounded dynamic PIVOT
 
 # ==============================================================================
-# P2-2: Readable composite key in scenario_merge drift error (not len:val)
+# P2-2: Readable composite key in scenario_merge drift error
 # ==============================================================================
 
 statement ok
@@ -574,7 +580,7 @@ statement ok
 INSERT INTO comp_d VALUES (DATE '2026-11-19', 'SUB_HARBOR', 'day', 5);
 
 statement ok
-CREATE SCENARIO s_compd ATTACH AS s_compd;
+CALL scenario_create_attach('s_compd', alias := 's_compd');
 
 statement ok
 UPDATE s_compd.comp_d SET headcount = 7;
@@ -583,18 +589,18 @@ statement ok
 UPDATE comp_d SET headcount = 6;
 
 statement ok
-DETACH SCENARIO s_compd;
+DETACH s_compd;
 
 statement error
-MERGE SCENARIO s_compd ON CONFLICT ABORT;
+CALL scenario_merge('s_compd', on_conflict := 'abort');
 ----
 2026-11-19|SUB_HARBOR|day
 
 statement ok
-DROP SCENARIO s_compd;
+CALL scenario_drop('s_compd');
 
 # ==============================================================================
-# P2-3: PREVIEW MERGE throws when base table vanished after DROP SCHEMA CASCADE
+# P2-3: scenario_merge_preview throws when base table vanished
 # ==============================================================================
 
 statement ok
@@ -607,7 +613,7 @@ statement ok
 INSERT INTO drop_me.t VALUES (1, 10);
 
 statement ok
-CREATE SCENARIO s_dm ATTACH AS s_dm;
+CALL scenario_create_attach('s_dm', alias := 's_dm');
 
 statement ok
 UPDATE s_dm.drop_me.t SET v = 20 WHERE id = 1;
@@ -616,22 +622,22 @@ statement ok
 DROP SCHEMA drop_me CASCADE;
 
 statement ok
-DETACH SCENARIO s_dm;
+DETACH s_dm;
 
 statement error
-PREVIEW MERGE SCENARIO s_dm;
+SELECT * FROM scenario_merge_preview('s_dm');
 ----
 base table 'drop_me.t' no longer exists
 
 statement ok
-DROP SCENARIO s_dm;
+CALL scenario_drop('s_dm');
 
 # ==============================================================================
-# P2-4: WHAT IF rejects TRUNCATE explicitly
+# P2-4: scenario_what_if rejects TRUNCATE explicitly
 # ==============================================================================
 
 statement error
-WHAT IF (TRUNCATE piv_t) SELECT * FROM piv_t;
+SELECT * FROM scenario_what_if('TRUNCATE piv_t', 'SELECT * FROM piv_t');
 ----
 WHAT IF does not support TRUNCATE
 
@@ -643,16 +649,16 @@ statement ok
 CREATE TABLE org_nodes (id VARCHAR PRIMARY KEY, parent_id VARCHAR REFERENCES org_nodes(id), label VARCHAR);
 
 statement ok
-CREATE SCENARIO s_org ATTACH AS s_org;
+CALL scenario_create_attach('s_org', alias := 's_org');
 
 statement ok
 INSERT INTO s_org.org_nodes VALUES ('GRANDCHILD', 'CHILD', 'gc'), ('CHILD', 'ROOT', 'c'), ('ROOT', NULL, 'r');
 
 statement ok
-DETACH SCENARIO s_org;
+DETACH s_org;
 
 statement ok
-MERGE SCENARIO s_org;
+CALL scenario_merge('s_org');
 
 query TTT
 SELECT id, parent_id, label FROM org_nodes ORDER BY id;
@@ -662,7 +668,7 @@ GRANDCHILD	CHILD	gc
 ROOT	NULL	r
 
 statement ok
-DROP SCENARIO s_org;
+CALL scenario_drop('s_org');
 
 # ==============================================================================
 # P2-10: Swapped scenario_table arg hint & MERGE INTO double-touch verb name
@@ -675,7 +681,7 @@ statement ok
 INSERT INTO hint_t VALUES (1, 10);
 
 statement ok
-CREATE SCENARIO hint_s ATTACH AS hint_s;
+CALL scenario_create_attach('hint_s', alias := 'hint_s');
 
 statement error
 SELECT * FROM scenario_table('hint_s', 'hint_t');
@@ -689,10 +695,10 @@ ON t.id = src.id
 WHEN MATCHED AND src.v = 20 THEN UPDATE SET v = src.v
 WHEN MATCHED AND src.v = 30 THEN DELETE;
 ----
-Scenario MERGE INTO modified the same row twice
+<REGEX>:.*(Scenario MERGE INTO modified the same row twice|same target row more than once).*
 
 statement ok
-DETACH SCENARIO hint_s;
+DETACH hint_s;
 
 statement ok
-DROP SCENARIO hint_s;
+CALL scenario_drop('hint_s');

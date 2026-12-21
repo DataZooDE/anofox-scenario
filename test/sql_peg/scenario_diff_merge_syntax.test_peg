@@ -1,4 +1,4 @@
-# name: test/sql/scenario_diff_merge_syntax.test
+# name: test/sql_peg/scenario_diff_merge_syntax.test_peg
 # description: R3: Composable DIFF SCENARIO, PREVIEW MERGE SCENARIO, MERGE SCENARIO, and MERGE INTO non-collision
 # group: [anofox_scenario]
 

@@ -9,13 +9,13 @@ description: >
   MERGE SCENARIO ... SNAPSHOT ... SCHEMA, AT (SCENARIO => ...), SET active_grammar_extensions,
   or SET current_dialect. Not for exploring variants (anofox-scenario-what-if) or dry runs
   (anofox-scenario-safe-change).
-version: 2026.12.20
+version: 2026.12.21
 user-invocable: false
 ---
 
 # Anofox Scenario — Snapshot & Audit Playbook
 
-**Extension:** `anofox_scenario` v2026.12.20 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
+**Extension:** `anofox_scenario` v2026.12.21 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
 
 A snapshot is a scenario that does not move with the base (materialized, or pinned to a
 DuckLake snapshot) and is frozen against writes. Errors & settings:

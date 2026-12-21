@@ -11,13 +11,13 @@ description: >
   scenario_eval, scenario_create_attach). Forecast per scenario with anofox_forecast. Not for
   merging changes (anofox-scenario-safe-change) or frozen approvals
   (anofox-scenario-snapshot-audit).
-version: 2026.12.20
+version: 2026.12.21
 user-invocable: false
 ---
 
 # Anofox Scenario — What-If Planning Playbook
 
-**Extension:** `anofox_scenario` v2026.12.20 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions) | **Install:** `INSTALL anofox_scenario FROM community; LOAD anofox_scenario;`
+**Extension:** `anofox_scenario` v2026.12.21 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions) | **Install:** `INSTALL anofox_scenario FROM community; LOAD anofox_scenario;`
 
 Model what-if variants without modifying the real tables. Only changed rows are stored.
 Errors, full signatures & edge cases: `anofox-scenario-reference`. Forecasting per scenario:

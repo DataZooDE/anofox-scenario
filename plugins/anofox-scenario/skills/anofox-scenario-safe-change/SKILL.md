@@ -9,13 +9,13 @@ description: >
   DROP SCENARIO IF EXISTS, SET active_grammar_extensions, SET current_dialect,
   scenario_create_attach, scenario_what_if, or scenario_merge. Not for comparing variants
   (anofox-scenario-what-if) or approved baselines (anofox-scenario-snapshot-audit).
-version: 2026.12.20
+version: 2026.12.21
 user-invocable: false
 ---
 
 # Anofox Scenario — Safe Change Playbook
 
-**Extension:** `anofox_scenario` v2026.12.20 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
+**Extension:** `anofox_scenario` v2026.12.21 | **DuckDB:** v2.0.1 (4-tier SQL syntax + functions) & v1.5.6+ (functions)
 
 Run the change in a scenario, validate it, read the diff and preview, then merge atomically
 or drop it. Errors, transactions & edge cases: `anofox-scenario-reference`. Undo records,

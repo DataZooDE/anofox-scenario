@@ -1,4 +1,4 @@
-# name: test/sql/scenario_ddl_syntax.test
+# name: test/sql_peg/scenario_ddl_syntax.test_peg
 # description: R2: Tier 1 scenario DDL syntax, autocommit CREATE ... ATTACH, USE SCENARIO unwrapping, and composable SHOW SCENARIOS
 # group: [anofox_scenario]
 
