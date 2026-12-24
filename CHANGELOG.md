@@ -6,3 +6,6 @@ the next release while they are being developed; they move into the release note
 release is cut.
 
 ## Unreleased
+
+- Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no longer ends the process
+  (SIGPIPE on Linux and macOS). Nothing is sent from CI.

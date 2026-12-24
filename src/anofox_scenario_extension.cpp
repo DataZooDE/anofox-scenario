@@ -18,7 +18,7 @@
 #include "anofox_scenario_banner.hpp"
 
 #ifdef HAS_POSTHOG_TELEMETRY
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp"
 #endif
 
 
@@ -99,6 +99,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// PostHog telemetry (schema 2): envelope-only extension_loaded event.
 	// Respects DATAZOO_DISABLE_TELEMETRY and the opt-out setting below.
 #ifdef HAS_POSTHOG_TELEMETRY
+	// Before any event: none is sent while enable_external_access is false.
+	FollowExternalAccess(loader.GetDatabaseInstance());
 	auto &telemetry = PostHogTelemetry::Instance();
 
 	// Auto-disable telemetry in CI environments
